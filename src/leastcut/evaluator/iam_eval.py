@@ -1,0 +1,513 @@
+"""
+Pure-Python AWS IAM policy evaluator.
+
+Priority order (AWS spec):
+  1. Explicit Deny in any identity policy   → deny
+  2. Permissions boundary blocks            → deny
+  3. Any Allow in identity policies         → allow
+  4. Implicit deny
+
+NotAction / NotResource semantics are supported.
+Condition operators: StringEquals, StringLike, ArnLike, StringNotEquals,
+  DateGreaterThan, DateLessThan, Null — including aws:TokenIssueTime.
+
+iam:PassedToService check: when a PassRole escalation rule's required permission
+carries a passed_to_service annotation, the evaluator verifies that the
+principal's PassRole Allow statement is NOT restricted (via
+StringEquals iam:PassedToService) to a *different* service.
+
+AWS-managed-policy guard: a resource constraint that resolves to
+arn:aws:iam::aws:policy/… (or a glob that can ONLY match that prefix) is
+considered non-exploitable for self-mutation escalation rules.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+from datetime import UTC, datetime
+from typing import Any
+
+from leastcut.models import (
+    EscalationRule,
+    EvalDecision,
+    EvalRequest,
+    IAMPrincipal,
+    PolicyDocument,
+    PolicyStatement,
+)
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+_AWS_MANAGED_PREFIX = "arn:aws:iam::aws:policy/"
+
+
+# ---------------------------------------------------------------------------
+# Glob matching helpers (AWS IAM semantics)
+# ---------------------------------------------------------------------------
+
+
+def _glob_match(pattern: str, value: str) -> bool:
+    """Case-insensitive glob match using only * and ? (no regexps)."""
+    return fnmatch.fnmatchcase(value.lower(), pattern.lower())
+
+
+def _action_matches(pattern: str, action: str) -> bool:
+    return _glob_match(pattern, action)
+
+
+def _resource_matches(pattern: str, resource: str) -> bool:
+    return _glob_match(pattern, resource)
+
+
+# ---------------------------------------------------------------------------
+# Datetime parsing
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso(ts: str) -> datetime:
+    """Parse ISO-8601 / RFC-3339 timestamp to aware UTC datetime."""
+    ts = ts.rstrip("Z")
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt
+
+
+# ---------------------------------------------------------------------------
+# Condition evaluation
+# ---------------------------------------------------------------------------
+
+
+def _eval_condition_block(
+    conditions: dict[str, dict[str, Any]],
+    context: dict[str, Any],
+    now_iso: str | None,
+) -> bool:
+    """
+    Evaluate all condition operators. Returns True only when every condition passes.
+
+    Unknown operators fail closed (conservative: deny).
+    """
+    for operator, key_vals in conditions.items():
+        for cond_key, expected_raw in key_vals.items():
+            expected_list: list[str] = (
+                [expected_raw] if isinstance(expected_raw, str) else list(expected_raw)
+            )
+            ctx_val = context.get(cond_key, "")
+            ctx_vals: list[str] = (
+                [ctx_val] if isinstance(ctx_val, str) else list(ctx_val)
+            )
+
+            op = operator.lower()
+
+            if op == "stringequals":
+                if not any(cv == ev for cv in ctx_vals for ev in expected_list):
+                    return False
+
+            elif op == "stringlike" or op == "arnlike":
+                if not any(
+                    _glob_match(ev, cv) for cv in ctx_vals for ev in expected_list
+                ):
+                    return False
+
+            elif op == "stringnotequals":
+                if any(cv == ev for cv in ctx_vals for ev in expected_list):
+                    return False
+
+            elif op == "dategreaterthan":
+                threshold = _parse_iso(expected_list[0])
+                raw_time = context.get(cond_key)
+                if raw_time is not None:
+                    actual_dt = _parse_iso(
+                        raw_time if isinstance(raw_time, str) else raw_time[0]
+                    )
+                elif now_iso is not None:
+                    actual_dt = _parse_iso(now_iso)
+                else:
+                    return False  # Cannot evaluate → deny
+                if not (actual_dt > threshold):
+                    return False
+
+            elif op == "datelessthan":
+                threshold = _parse_iso(expected_list[0])
+                raw_time = context.get(cond_key)
+                if raw_time is not None:
+                    actual_dt = _parse_iso(
+                        raw_time if isinstance(raw_time, str) else raw_time[0]
+                    )
+                elif now_iso is not None:
+                    actual_dt = _parse_iso(now_iso)
+                else:
+                    return False
+                if not (actual_dt < threshold):
+                    return False
+
+            elif op == "null":
+                is_absent = cond_key not in context or ctx_vals == [""]
+                expected_bool = expected_list[0].lower() == "true"
+                if expected_bool != is_absent:
+                    return False
+
+            else:
+                # Unknown operator — fail closed
+                return False
+
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Statement-level matching
+# ---------------------------------------------------------------------------
+
+
+def _statement_allows(
+    stmt: PolicyStatement,
+    action: str,
+    resource: str,
+    context: dict[str, Any],
+    now_iso: str | None,
+) -> bool:
+    """True when this Allow statement covers (action, resource) with conditions met."""
+    if stmt.effect != "Allow":
+        return False
+    # Action matching
+    if stmt.not_actions:
+        # NotAction: allowed only if action does NOT match any excluded pattern
+        if any(_action_matches(na, action) for na in stmt.not_actions):
+            return False
+    else:
+        if not any(_action_matches(a, action) for a in stmt.actions):
+            return False
+    # Resource matching
+    if stmt.not_resources:
+        if any(_resource_matches(nr, resource) for nr in stmt.not_resources):
+            return False
+    else:
+        if not any(_resource_matches(r, resource) for r in stmt.resources):
+            return False
+    # Conditions
+    return not (stmt.conditions and not _eval_condition_block(stmt.conditions, context, now_iso))
+
+
+def _statement_denies(
+    stmt: PolicyStatement,
+    action: str,
+    resource: str,
+    context: dict[str, Any],
+    now_iso: str | None,
+) -> bool:
+    """True when this Deny statement covers (action, resource) with conditions met."""
+    if stmt.effect != "Deny":
+        return False
+    if stmt.not_actions:
+        if any(_action_matches(na, action) for na in stmt.not_actions):
+            return False
+    else:
+        if not any(_action_matches(a, action) for a in stmt.actions):
+            return False
+    if stmt.not_resources:
+        if any(_resource_matches(nr, resource) for nr in stmt.not_resources):
+            return False
+    else:
+        if not any(_resource_matches(r, resource) for r in stmt.resources):
+            return False
+    return not (stmt.conditions and not _eval_condition_block(stmt.conditions, context, now_iso))
+
+
+# ---------------------------------------------------------------------------
+# AWS-managed-policy immutability helpers
+# ---------------------------------------------------------------------------
+
+
+def _policy_is_aws_managed(policy: PolicyDocument) -> bool:
+    if policy.managed_by_aws:
+        return True
+    return bool(policy.arn and policy.arn.startswith(_AWS_MANAGED_PREFIX))
+
+
+def _resource_is_aws_managed(resource: str) -> bool:
+    """
+    True when the resource constraint can ONLY refer to AWS-managed policies.
+
+    A glob like "arn:aws:iam::aws:policy/*" matches exclusively AWS-managed ARNs.
+    A glob like "arn:aws:iam::*:policy/*" can match customer-managed ARNs too,
+    so it is NOT considered exclusively AWS-managed.
+    """
+    # Literal AWS-managed ARN
+    if resource.startswith(_AWS_MANAGED_PREFIX):
+        return True
+    # Glob that ONLY matches aws-managed prefix — the account segment must be
+    # the literal "aws", not a wildcard that could match account IDs.
+    # We check that the pattern cannot match a 12-digit account ARN by
+    # attempting to match a customer ARN against the pattern.
+    sample_customer = "arn:aws:iam::123456789012:policy/anything"
+    if fnmatch.fnmatchcase(sample_customer.lower(), resource.lower()):
+        # Pattern can match a customer-managed ARN → not exclusively AWS-managed
+        return False
+    # Pattern cannot match the sample customer ARN.
+    # Also verify it *can* match an AWS-managed ARN to avoid false-negatives.
+    sample_aws = f"{_AWS_MANAGED_PREFIX}test"
+    return fnmatch.fnmatchcase(sample_aws.lower(), resource.lower())
+
+
+# ---------------------------------------------------------------------------
+# Public API: evaluate_action
+# ---------------------------------------------------------------------------
+
+
+def evaluate_action(
+    principal: IAMPrincipal,
+    request: EvalRequest,
+    *,
+    now_iso: str | None = None,
+) -> EvalDecision:
+    """
+    Evaluate whether *principal* may perform *request.action* on *request.resource*.
+
+    Follows AWS evaluation logic:
+      1. Explicit Deny in any identity policy → deny (explicit_deny=True)
+      2. Permissions boundary blocks → deny (boundary_blocked=True)
+      3. Allow in any identity policy → allow
+      4. Implicit deny
+    """
+    action = request.action
+    resource = request.resource
+    ctx: dict[str, Any] = dict(request.context)
+
+    all_policies: list[PolicyDocument] = list(principal.attached_policies) + list(
+        principal.inline_policies
+    )
+
+    # Step 1: explicit Deny scan
+    deny_sids: list[str] = []
+    for policy in all_policies:
+        for stmt in policy.statements:
+            if _statement_denies(stmt, action, resource, ctx, now_iso):
+                deny_sids.append(stmt.sid or "(unnamed)")
+
+    if deny_sids:
+        return EvalDecision(
+            allowed=False,
+            explicit_deny=True,
+            matching_deny_sids=deny_sids,
+        )
+
+    # Step 2: permissions boundary
+    boundary = principal.permissions_boundary
+    if boundary is not None and not boundary.content_unknown:
+        boundary_allows = any(
+            _statement_allows(stmt, action, resource, ctx, now_iso)
+            for stmt in boundary.statements
+        )
+        if not boundary_allows:
+            return EvalDecision(allowed=False, boundary_blocked=True)
+
+    # Step 3: Allow scan
+    allow_sids: list[str] = []
+    for policy in all_policies:
+        for stmt in policy.statements:
+            if _statement_allows(stmt, action, resource, ctx, now_iso):
+                allow_sids.append(stmt.sid or "(unnamed)")
+
+    if allow_sids:
+        return EvalDecision(allowed=True, matching_allow_sids=allow_sids)
+
+    # A referenced policy whose body is absent from the snapshot may contain an
+    # Allow. Over-approximate it so incomplete inventory cannot look safe.
+    unknown_policies = [policy for policy in all_policies if policy.content_unknown]
+    if unknown_policies:
+        return EvalDecision(
+            allowed=True,
+            matching_allow_sids=[
+                f"{policy.id} (unknown policy content)" for policy in unknown_policies
+            ],
+        )
+
+    # Step 4: implicit deny
+    return EvalDecision(allowed=False)
+
+
+# ---------------------------------------------------------------------------
+# PassedToService checking helpers
+# ---------------------------------------------------------------------------
+
+
+def _default_resource_witness(action: str) -> str:
+    """Choose a representative non-AWS-managed ARN for a broad resource grant."""
+    service, _, operation = action.partition(":")
+    if service.lower() == "iam":
+        resource_type = "role" if operation.lower() == "passrole" else "policy"
+        return f"arn:aws:iam::123456789012:{resource_type}/leastcut-candidate"
+    if service.lower() == "s3":
+        return "arn:aws:s3:::leastcut-candidate/object"
+    return f"arn:aws:{service.lower()}:us-east-1:123456789012:resource/leastcut-candidate"
+
+
+def _resource_witnesses(pattern: str, action: str) -> list[str]:
+    """Create concrete candidate ARNs that can be checked against a resource glob."""
+    if pattern == "*":
+        base = _default_resource_witness(action)
+        return [base, base.replace("leastcut-candidate", "leastcut-other")]
+
+    if not pattern.lower().startswith("arn:"):
+        return [pattern.replace("*", "leastcut-candidate").replace("?", "x")]
+
+    variants: list[str] = []
+    for label in ("leastcut-candidate", "leastcut-other"):
+        parts = pattern.split(":")
+        for index, part in enumerate(parts):
+            if index == 4 and ("*" in part or "?" in part):
+                parts[index] = "123456789012"
+            else:
+                parts[index] = part.replace("*", label).replace("?", "x")
+        variants.append(":".join(parts))
+    return list(dict.fromkeys(variants))
+
+
+def _action_allowed_on_some_resource(
+    principal: IAMPrincipal,
+    action: str,
+    now_iso: str | None,
+    context: dict[str, Any],
+) -> bool:
+    """
+    Return True when the principal has at least one non-denied Allow statement
+    that covers *action* on some resource that is NOT exclusively AWS-managed.
+
+    Used as a fallback when the rule resource constraint resolves to "*" but the
+    principal's policy only allows the action on a specific ARN pattern.
+
+    Candidate resources are passed through the full evaluator, so explicit Denies
+    and a permissions boundary are applied to the same concrete ARN as the Allow.
+    """
+    all_policies = list(principal.attached_policies) + list(principal.inline_policies)
+
+    for policy in all_policies:
+        for stmt in policy.statements:
+            if stmt.effect != "Allow":
+                continue
+            action_ok = (
+                not any(_action_matches(na, action) for na in stmt.not_actions)
+                if stmt.not_actions
+                else any(_action_matches(a, action) for a in stmt.actions)
+            )
+            if not action_ok:
+                continue
+            patterns = ["*"] if stmt.not_resources else stmt.resources
+            for pattern in patterns:
+                for candidate in _resource_witnesses(pattern, action):
+                    if _resource_is_aws_managed(candidate):
+                        continue
+                    request = EvalRequest(
+                        principal_id=principal.id,
+                        action=action,
+                        resource=candidate,
+                        context=context,
+                    )
+                    if evaluate_action(principal, request, now_iso=now_iso).allowed:
+                        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Public API: check_escalation_rule
+# ---------------------------------------------------------------------------
+
+
+def check_escalation_rule(
+    principal: IAMPrincipal,
+    rule: EscalationRule,
+    *,
+    all_principals: list[IAMPrincipal] | None = None,
+    now_iso: str | None = None,
+) -> bool:
+    """
+    Return True iff the principal satisfies ALL required_permissions of the rule.
+
+    Checks ONLY required_permissions (never additional_permissions).
+
+    Special handling:
+    - AWS-managed-policy resource constraints → non-exploitable → False
+    - iam:PassRole with passed_to_service annotation → check service constraint
+    """
+    for ep in rule.required_permissions:
+        raw_resource = ep.resource_constraints or "*"
+
+        # Resolve a plain-text resource constraint to an evaluable ARN.
+        # For human-readable strings like "Target role ARN must be in Resource",
+        # we fall back to "*" so evaluate_action is permissive.
+        evaluable_resource = _resolve_resource_constraint(raw_resource)
+
+        # AWS-managed-policy immutability guard: if the resource constraint
+        # resolves exclusively to AWS-managed-policy ARNs, this path is not
+        # exploitable by the customer.
+        if _resource_is_aws_managed(evaluable_resource):
+            return False
+
+        # Build a minimal EvalRequest for this permission
+        context: dict[str, Any] = {}
+        if ep.permission.lower() == "iam:passrole" and ep.passed_to_service:
+            context["iam:PassedToService"] = ep.passed_to_service
+        req = EvalRequest(
+            principal_id=principal.id,
+            action=ep.permission,
+            resource=evaluable_resource,
+            context=context,
+        )
+        decision = evaluate_action(principal, req, now_iso=now_iso)
+        if not decision.allowed:
+            # Secondary check: if the rule uses a free-text resource constraint
+            # (resolved to "*"), the principal may be allowed on a specific ARN
+            # pattern rather than "*". Verify by checking each Allow statement
+            # directly for any non-AWS-managed resource coverage.
+            if evaluable_resource == "*":
+                if not _action_allowed_on_some_resource(
+                    principal, ep.permission, now_iso, context
+                ):
+                    return False
+            else:
+                return False
+
+    return True
+
+
+def _resolve_resource_constraint(rc: str) -> str:
+    """
+    Convert a human-readable resource-constraint string to an evaluable ARN glob.
+
+    Rules:
+    - If it looks like an ARN or ARN glob (starts with "arn:"), return as-is.
+    - If it is "*", return "*".
+    - Otherwise (plain English description), return "*" so the evaluator is permissive.
+    """
+    if not rc:
+        return "*"
+    stripped = rc.strip()
+    if stripped == "*" or stripped.startswith("arn:"):
+        return stripped
+    # Plain English description → permissive
+    return "*"
+
+
+# ---------------------------------------------------------------------------
+# Public API: find_principal_escalations
+# ---------------------------------------------------------------------------
+
+
+def find_principal_escalations(
+    principal: IAMPrincipal,
+    rules: list[EscalationRule],
+    *,
+    all_principals: list[IAMPrincipal] | None = None,
+    now_iso: str | None = None,
+) -> list[EscalationRule]:
+    """Return every EscalationRule triggered by this principal."""
+    return [
+        rule
+        for rule in rules
+        if check_escalation_rule(
+            principal, rule, all_principals=all_principals, now_iso=now_iso
+        )
+    ]

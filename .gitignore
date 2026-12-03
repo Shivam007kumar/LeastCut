@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+data/leastcut.rl
+data/leastcut.rl-wal
+data/leastcut.rl-shm
+*.rl-wal
+*.rl-shm
