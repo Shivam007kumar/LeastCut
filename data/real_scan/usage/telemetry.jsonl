@@ -1,0 +1,6 @@
+{"principal_id": "app-worker", "action": "s3:GetObject", "resource": "arn:aws:s3:::acme-data/*"}
+{"principal_id": "github-deploy", "action": "s3:GetObject", "resource": "arn:aws:s3:::acme-artifacts/*"}
+{"principal_id": "ai-agent", "action": "bedrock:InvokeModel", "resource": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4"}
+{"principal_id": "ai-agent", "action": "bedrock:ListFoundationModels", "resource": "*"}
+{"principal_id": "ai-agent", "owner": "ai-platform@acme.example"}
+{"workflow_id": "ci-triage", "tool_name": "issues", "domain": "api.github.com"}

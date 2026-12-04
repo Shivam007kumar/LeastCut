@@ -1,0 +1,41 @@
+# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"demo","body_hash":"demo","strict":true,"agent_id":"claude"}
+name: "CI Issue Triage"
+on:
+  workflow_dispatch:
+  issues:
+    types: [opened]
+permissions: {}
+jobs:
+  activation:
+    name: activation
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      issues: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Setup
+        uses: ./actions/setup
+  agent:
+    name: agent
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - name: Checkout actions folder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: actions
+      - name: Run agent
+        uses: ./actions/agent
+  safe_outputs:
+    name: safe_outputs
+    runs-on: ubuntu-slim
+    permissions:
+      issues: write
+    steps:
+      - name: Safe outputs
+        uses: ./actions/safe-outputs

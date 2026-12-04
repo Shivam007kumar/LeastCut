@@ -27,6 +27,7 @@ dev = [
     "pytest-cov>=5.0",
     "hypothesis>=6.115",
     "ruff>=0.8",
+    "httpx>=0.27",
 ]
 web = [
     "fastapi>=0.115",

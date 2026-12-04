@@ -320,16 +320,25 @@ def _has_bedrock_permission(principal: IAMPrincipal) -> bool:
     return False
 
 
-def _finops_actions(principal: IAMPrincipal) -> list[CutAction]:
+def _finops_actions(principal: IAMPrincipal, usages: list[ObservedUsage]) -> list[CutAction]:
     if not _has_bedrock_permission(principal):
         return []
     owner_tag = (principal.tags or {}).get("owner", "")
-    if _EMAIL_RE.match(owner_tag):
+    if _EMAIL_RE.fullmatch(owner_tag):
         return []
+    # Prefer the owner email attributed by the CUR 2.0 telemetry
+    email = _FINOPS_EMAIL
+    for u in usages:
+        if (
+            u.principal_or_workflow_id == principal.id
+            and _EMAIL_RE.fullmatch(u.owner)
+        ):
+            email = u.owner
+            break
     return [CutAction(
         action_type="add_owner_tag",
         target_id=principal.id,
-        details={"owner": _FINOPS_EMAIL},
+        details={"owner": email},
         cost=0.0,
     )]
 
@@ -368,7 +377,7 @@ def compute_rollback_cut(
         principals, wfs, all_actions
     )
     for pp in patched_principals:
-        all_actions.extend(_finops_actions(pp))
+        all_actions.extend(_finops_actions(pp, usages))
 
     # Modified workflows (apply trims)
     wf_map = {w.id: w for w in wfs}

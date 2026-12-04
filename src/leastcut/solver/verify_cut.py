@@ -172,10 +172,10 @@ def verify_cut(
         if not _has_bedrock_permission(p):
             continue
         owner_tag = (p.tags or {}).get("owner", "")
-        has_valid_tag = bool(_EMAIL_RE.match(owner_tag))
+        has_valid_tag = bool(_EMAIL_RE.fullmatch(owner_tag))
         has_cut_action = p.id in add_owner_tag_targets
         email_in_cut = (
-            bool(_EMAIL_RE.match(
+            bool(_EMAIL_RE.fullmatch(
                 str(add_owner_tag_targets[p.id].details.get("owner", ""))
             ))
             if has_cut_action

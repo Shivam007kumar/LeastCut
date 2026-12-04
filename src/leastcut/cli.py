@@ -199,7 +199,7 @@ def _audit_findings(
                 for act in stmt.actions:
                     if any(act.lower().startswith(x) for x in _BEDROCK_PREFIXES) or act == "*":
                         has_bedrock = True
-        if has_bedrock and not _EMAIL_RE.match((p.tags or {}).get("owner", "")):
+        if has_bedrock and not _EMAIL_RE.fullmatch((p.tags or {}).get("owner", "")):
             missing_owner.append(p)
 
     return escalations, oidc_findings, unpinned, missing_owner
@@ -519,18 +519,41 @@ def verify(
             if not evaluate_action(p, req, now_iso=DEFAULT_NOW).allowed:
                 broken.append(f"{p.id}: {action} on {resource}")
 
+    # FinOps: Bedrock/AgentCore principals must carry a valid owner tag
+    finops_missing: list[str] = []
+    for p in principals:
+        has_bedrock = False
+        for pol in list(p.attached_policies) + list(p.inline_policies):
+            for stmt in pol.statements:
+                if stmt.effect != "Allow":
+                    continue
+                for act in stmt.actions:
+                    if (
+                        any(act.lower().startswith(x) for x in _BEDROCK_PREFIXES)
+                        or act == "*"
+                    ):
+                        has_bedrock = True
+        if has_bedrock and not _EMAIL_RE.fullmatch((p.tags or {}).get("owner", "")):
+            finops_missing.append(p.id)
+
     t = Table(title="Verification")
     t.add_column("Check")
     t.add_column("Result")
     t.add_row("Principals", str(len(principals)))
     t.add_row("Escalations", str(len(escalations)) + (" ❌" if escalations else " ✅"))
     t.add_row("Broken usages", str(len(broken)) + (" ❌" if broken else " ✅"))
+    t.add_row(
+        "Missing owner tags",
+        str(len(finops_missing)) + (" ❌" if finops_missing else " ✅"),
+    )
     out.print(t)
 
-    if escalations or broken:
+    if escalations or broken or finops_missing:
         err.print("[red]Verification FAILED.[/red]")
         raise typer.Exit(code=1)
-    out.print("[green]Verified: 0 escalations, usages preserved.[/green]")
+    out.print(
+        "[green]Verified: 0 escalations, usages preserved, owner tags present.[/green]"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -632,6 +655,43 @@ def audit(
             raise typer.Exit(code=1)
     else:
         out.print("[green]Audit clean.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# leastcut serve
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def serve(
+    tf_dir: Annotated[Path | None, typer.Option(help="Terraform directory")] = None,
+    ghaw_dir: Annotated[Path | None, typer.Option(help="gh-aw directory")] = None,
+    rules_dir: Annotated[Path, typer.Option()] = Path("data/rules/pathfinding"),
+    usage: Annotated[Path | None, typer.Option(help="observed-usage JSONL")] = None,
+    db: Annotated[
+        str,
+        typer.Option(help="RelateDB path (:memory: or a .rl file to persist)"),
+    ] = ":memory:",
+    host: Annotated[str, typer.Option(help="bind host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="bind port")] = 8000,
+) -> None:
+    """Serve the interactive web explorer (offline, zero-CDN)."""
+    import uvicorn
+
+    from leastcut.web.server import create_app
+
+    web_app = create_app(
+        tf_dir=str(tf_dir) if tf_dir else None,
+        ghaw_dir=str(ghaw_dir) if ghaw_dir else None,
+        rules_dir=str(rules_dir),
+        usage=str(usage) if usage else None,
+        db=db,
+    )
+    out.print(
+        f"[green]LeastCut explorer on http://{host}:{port} "
+        f"(db: {db})[/green]"
+    )
+    uvicorn.run(web_app, host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":

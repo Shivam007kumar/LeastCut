@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LeastCut</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- ── Header ─────────────────────────────────────────────────────────── -->
+<header class="site-header">
+  <p class="wordmark">LeastCut <span>Graph &amp; Cut Explorer</span></p>
+
+  <nav class="mode-toggle" id="mode-toggle" role="group" aria-label="Graph state">
+    <button id="btn-before" aria-pressed="true"  data-mode="before" class="active">Before cut</button>
+    <button id="btn-after"  aria-pressed="false" data-mode="after">After cut</button>
+  </nav>
+
+  <div class="layer-filters" id="layer-filters" role="group" aria-label="Layer filter">
+    <button class="layer-pill active" data-layer="all"    aria-pressed="true">All</button>
+    <button class="layer-pill"        data-layer="cloud"  aria-pressed="false">Cloud IAM</button>
+    <button class="layer-pill"        data-layer="oidc"   aria-pressed="false">OIDC</button>
+    <button class="layer-pill"        data-layer="ghaw"   aria-pressed="false">Workflows</button>
+    <button class="layer-pill"        data-layer="finops" aria-pressed="false">FinOps</button>
+  </div>
+</header>
+
+<!-- ── Stat strip ─────────────────────────────────────────────────────── -->
+<div class="stat-strip" id="stat-strip" role="region" aria-label="Summary metrics">
+  <!-- populated by JS -->
+</div>
+
+<!-- ── Main workbench ─────────────────────────────────────────────────── -->
+<div class="workbench" role="main">
+
+  <!-- Graph panel -->
+  <div class="graph-panel">
+    <div class="graph-scroll" id="graph-scroll">
+      <svg id="graph"
+           xmlns="http://www.w3.org/2000/svg"
+           role="group"
+           aria-labelledby="graph-title graph-description">
+        <title id="graph-title">Interactive attack graph</title>
+        <desc id="graph-description">Use Tab to enter the graph, arrow keys to move between nodes, and Enter or Space to inspect a node.</desc>
+        <defs>
+        <!-- Arrowheads -->
+        <marker id="arrow-crimson" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto" markerUnits="strokeWidth">
+          <path d="M0,0 L0,6 L8,3 z" fill="var(--crimson)"/>
+        </marker>
+        <marker id="arrow-slate" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto" markerUnits="strokeWidth">
+          <path d="M0,0 L0,6 L8,3 z" fill="var(--slate)"/>
+        </marker>
+        <marker id="arrow-amber" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto" markerUnits="strokeWidth">
+          <path d="M0,0 L0,6 L8,3 z" fill="var(--amber)"/>
+        </marker>
+        <marker id="arrow-cut" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto" markerUnits="strokeWidth">
+          <path d="M0,0 L0,6 L8,3 z" fill="var(--crimson)" opacity="0.6"/>
+        </marker>
+        <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto" markerUnits="strokeWidth">
+          <path d="M0,0 L0,6 L8,3 z" fill="var(--verdigris)"/>
+        </marker>
+        </defs>
+      </svg>
+    </div>
+
+    <!-- Footer strip: legend + status -->
+    <div class="graph-footer">
+      <div class="legend" id="legend" role="list" aria-label="Edge legend"></div>
+    </div>
+  </div>
+
+  <!-- Inspector rail -->
+  <aside class="inspector-rail" id="inspector-rail" aria-label="Node inspector">
+    <div class="inspector-header">
+      <h2 id="inspector-heading">Inspector</h2>
+      <button class="inspector-close" id="inspector-close" aria-label="Close inspector" hidden>&#215;</button>
+    </div>
+    <div class="inspector-body" id="inspector-body">
+      <div class="inspector-empty">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M12 7v5l3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+        <span>Select a node to inspect it</span>
+      </div>
+    </div>
+  </aside>
+
+</div>
+
+<!-- ── Footer bar ─────────────────────────────────────────────────────── -->
+<footer class="site-footer">
+  <button class="btn-patches" id="btn-patches" aria-expanded="false" aria-controls="patch-drawer">
+    Patches &amp; PR
+  </button>
+  <span class="status-text" id="status" role="status" aria-live="polite">Loading…</span>
+</footer>
+
+<!-- ── Patch drawer ───────────────────────────────────────────────────── -->
+<div class="patch-drawer" id="patch-drawer" hidden>
+  <div class="patch-tabs" role="tablist" aria-label="Patch report">
+    <button id="tab-patches-button" class="patch-tab active" data-tab="patches" role="tab" aria-selected="true" tabindex="0" aria-controls="tab-patches">Patch diffs</button>
+    <button id="tab-pr-button" class="patch-tab" data-tab="pr" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-pr">PR Markdown</button>
+  </div>
+  <div class="patch-body">
+    <div id="tab-patches" role="tabpanel" aria-labelledby="tab-patches-button"></div>
+    <pre id="tab-pr" role="tabpanel" aria-labelledby="tab-pr-button" hidden></pre>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

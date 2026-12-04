@@ -13,3 +13,5 @@ data/leastcut.rl-wal
 data/leastcut.rl-shm
 *.rl-wal
 *.rl-shm
+SKILL.md
+/.agents

@@ -475,6 +475,21 @@ class _TFState:
             return []
         return _statements_from_data_source_block(block)
 
+    @staticmethod
+    def _parse_tags(attrs: dict) -> dict[str, str]:
+        """Parse a Terraform `tags` attribute into a plain str dict."""
+        raw = attrs.get("tags")
+        if not isinstance(raw, dict):
+            return {}
+        tags: dict[str, str] = {}
+        for key, value in raw.items():
+            if str(key).startswith("__"):
+                continue
+            if isinstance(value, dict) and "__expr__" in value:
+                value = value.get("__expr__")
+            tags[_strip_quotes(str(key))] = _strip_quotes(str(value)) if value is not None else ""
+        return tags
+
     def _resolve_policy_body(self, body: Any) -> list[PolicyStatement]:
         """
         Parse policy body, handling data source references.
@@ -704,6 +719,7 @@ class _TFState:
                     arn=arn,
                     attached_policies=attached,
                     inline_policies=inline,
+                    tags=self._parse_tags(self.users.get(user_tf_name, {})),
                 )
             )
 
@@ -748,6 +764,7 @@ class _TFState:
                     attached_policies=attached,
                     inline_policies=inline,
                     assume_role_policy=assume_policy,
+                    tags=self._parse_tags(attrs),
                 )
             )
 
@@ -766,6 +783,7 @@ class _TFState:
                     kind="group",
                     arn=arn,
                     attached_policies=attached,
+                    tags=self._parse_tags(self.groups.get(group_tf_name, {})),
                 )
             )
 

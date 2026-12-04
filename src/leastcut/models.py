@@ -202,9 +202,8 @@ class WorkflowSpec(BaseModel):
 
 class ObservedUsage(BaseModel):
     """
-    Recorded runtime usage for a principal or workflow.
-
-    Used by verify_cut to confirm a cut does not remove needed access.
+    # Recorded runtime usage for a principal or workflow.
+    # Used by verify_cut to confirm a cut does not remove needed access.
     """
 
     principal_or_workflow_id: str
@@ -214,6 +213,8 @@ class ObservedUsage(BaseModel):
     tools_used: list[str] = Field(default_factory=list)
     # Network domains the workflow actually contacted.
     domains_used: list[str] = Field(default_factory=list)
+    # FinOps/CUR 2.0 owner email attribution for this principal (optional).
+    owner: str = ""
 
 
 # ---------------------------------------------------------------------------

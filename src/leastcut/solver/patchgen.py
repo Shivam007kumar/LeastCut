@@ -144,7 +144,9 @@ def _apply_md_cut_actions(
 
 
 def _hcl_string(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """Serialize a literal Terraform string without interpolation or escapes."""
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("${", "$${")
+    return '"' + escaped + '"'
 
 
 def _hcl_list(items: list[str]) -> str:
@@ -266,6 +268,69 @@ def _patch_tf_policy_body(
     )
 
 
+def _inject_owner_tag(
+    original_text: str,
+    principal_id: str,
+    owner_email: str,
+) -> str:
+    """
+    Add (or merge into) the `tags` block of the aws_iam_role / aws_iam_user
+    resource named *principal_id* so the patched Terraform carries the
+    FinOps owner email.
+    """
+    for rtype in ("aws_iam_role", "aws_iam_user"):
+        header = f'resource "{rtype}" "{principal_id}"'
+        idx = original_text.find(header)
+        if idx == -1:
+            continue
+        # Find the opening brace of the block
+        brace_rel = original_text.find("{", idx)
+        if brace_rel == -1:
+            continue
+        # Bound the window at this block's closing brace (a '}' at
+        # column 0) so we never leak into the next resource.
+        close_abs = original_text.find("\n}", brace_rel)
+        if close_abs == -1:
+            close_abs = min(brace_rel + 4096, len(original_text))
+        window = original_text[brace_rel:close_abs]
+        m = re.search(r"^[ \t]*tags[ \t]*=[ \t]*\{", window, re.MULTILINE)
+        if m is not None:
+            # Merge owner into the existing tags map
+            tag_open_abs = brace_rel + m.start()
+            close_rel = window.find("}", m.end())
+            if close_rel == -1:
+                continue
+            existing_block = window[m.start() : close_rel]
+            owner_match = re.search(
+                r"(?m)^([ \t]*owner[ \t]*=[ \t]*).*$", existing_block
+            )
+            if owner_match:
+                new_block = (
+                    existing_block[: owner_match.start()]
+                    + owner_match.group(1)
+                    + _hcl_string(owner_email)
+                    + existing_block[owner_match.end() :]
+                )
+            else:
+                new_block = (
+                    existing_block.rstrip()
+                    + f"\n    owner = {_hcl_string(owner_email)}\n  "
+                )
+            return (
+                original_text[:tag_open_abs]
+                + new_block
+                + original_text[brace_rel + close_rel :]
+            )
+        # No tags block: insert one right after the opening brace line
+        insert_at = brace_rel + 1
+        line_end = original_text.find("\n", brace_rel)
+        if line_end != -1:
+            insert_at = line_end + 1
+        tag_block = f"  tags = {{\n    owner = {_hcl_string(owner_email)}\n  }}\n"
+        return original_text[:insert_at] + tag_block + original_text[insert_at:]
+    return original_text
+
+
 # ---------------------------------------------------------------------------
 # IAM JSON statement serialization
 # ---------------------------------------------------------------------------
@@ -332,6 +397,16 @@ def generate_patches(
                     pass
                 attempt = _patch_tf_policy_body(
                     patched_text, pol.name, pol.statements
+                )
+                if attempt != patched_text:
+                    patched_text = attempt
+            # Inject FinOps owner tags
+            for action in cut.actions:
+                if action.action_type != "add_owner_tag":
+                    continue
+                owner = str(action.details.get("owner", ""))
+                attempt = _inject_owner_tag(
+                    patched_text, action.target_id, owner
                 )
                 if attempt != patched_text:
                     patched_text = attempt

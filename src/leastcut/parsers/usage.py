@@ -92,6 +92,8 @@ def _merge_usages(usages: list[ObservedUsage]) -> list[ObservedUsage]:
                 if domain not in existing_domains:
                     existing.domains_used.append(domain)  # type: ignore[attr-defined]
                     existing_domains.add(domain)
+            if u.owner and not existing.owner:
+                existing.owner = u.owner  # type: ignore[attr-defined]
     return list(merged.values())
 
 
@@ -164,17 +166,28 @@ def parse_usage_jsonl(path: Path) -> list[ObservedUsage]:
             )
             continue
 
-        # Try FinOps / generic format: {principal_id, action, resource}
+        # Try FinOps / generic format: {principal_id, action, resource, owner?}
         pid = record.get("principal_id")
-        action = record.get("action") or record.get("event")
-        if pid and action:
-            resource = str(record.get("resource", "*"))
-            raw_usages.append(
-                ObservedUsage(
-                    principal_or_workflow_id=str(pid),
-                    iam_calls=[(str(action), resource)],
+        if pid:
+            action = record.get("action") or record.get("event")
+            owner = str(record.get("owner", "") or "")
+            if action:
+                resource = str(record.get("resource", "*"))
+                raw_usages.append(
+                    ObservedUsage(
+                        principal_or_workflow_id=str(pid),
+                        iam_calls=[(str(action), resource)],
+                        owner=owner,
+                    )
                 )
-            )
+            elif owner:
+                # Owner-only CUR 2.0 attribution line
+                raw_usages.append(
+                    ObservedUsage(
+                        principal_or_workflow_id=str(pid),
+                        owner=owner,
+                    )
+                )
             continue
 
         # Try gh-aw audit format: {action, actor, ...}
