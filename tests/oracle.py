@@ -770,19 +770,44 @@ class OracleGraph:
             if wf.id_token_write:
                 for p in principals:
                     if p.kind == "role" and p.assume_role_policy is not None:
-                        # Check that the trust policy doesn't explicitly deny OIDC access
-                        # via a Deny statement (conservative: add edge if no explicit deny)
-                        has_deny = any(
-                            _statement_denies(
-                                stmt,
-                                "sts:AssumeRoleWithWebIdentity",
-                                "*",
-                                {},
-                                now_iso,
+                        trust_statements = p.assume_role_policy.statements
+
+                        def oidc_stmt_matches(stmt: PolicyStatement) -> bool:
+                            if stmt.not_actions:
+                                action_ok = not any(
+                                    _action_matches(
+                                        pattern, "sts:AssumeRoleWithWebIdentity"
+                                    )
+                                    for pattern in stmt.not_actions
+                                )
+                            else:
+                                action_ok = any(
+                                    _action_matches(
+                                        pattern, "sts:AssumeRoleWithWebIdentity"
+                                    )
+                                    for pattern in stmt.actions
+                                )
+                            principal_ok = any(
+                                principal == "*"
+                                or principal == "token.actions.githubusercontent.com"
+                                or principal.endswith(
+                                    "/token.actions.githubusercontent.com"
+                                )
+                                for principal in stmt.principals.get("Federated", [])
                             )
-                            for stmt in p.assume_role_policy.statements
+                            return action_ok and principal_ok
+
+                        has_github_allow = any(
+                            stmt.effect == "Allow" and oidc_stmt_matches(stmt)
+                            for stmt in trust_statements
                         )
-                        if not has_deny:
+                        has_blocking_deny = any(
+                            stmt.effect == "Deny"
+                            and not stmt.conditions
+                            and oidc_stmt_matches(stmt)
+                            for stmt in trust_statements
+                        )
+                        if has_github_allow and not has_blocking_deny:
                             self.g.add_edge(
                                 wf.id, p.id, edge_type="OIDC_TRUSTS"
                             )

@@ -345,6 +345,35 @@ class TestShortestPathParity:
             f"Cross-plane OIDC path must be >= 2 hops; got {oracle_len}"
         )
 
+    def test_aws_assume_role_trust_does_not_create_oidc_edge(self) -> None:
+        """An AWS Principal trust for AssumeRole is not GitHub OIDC trust."""
+        role = IAMPrincipal(
+            id="aws-trust-role",
+            name="aws-trust-role",
+            kind="role",
+            arn="arn:aws:iam::123456789012:role/aws-trust-role",
+            assume_role_policy=PolicyDocument(
+                id="aws-trust",
+                statements=[
+                    PolicyStatement(
+                        actions=["sts:AssumeRole"],
+                        resources=["*"],
+                        principals={"AWS": ["*"]},
+                    )
+                ],
+            ),
+        )
+        workflow = _oidc_workflow()
+        oracle = OracleGraph()
+        oracle.build([role], [], [workflow])
+        assert oracle.attack_edge_count().get("OIDC_TRUSTS", 0) == 0
+
+        with GraphActor(":memory:") as actor:
+            init_schema(actor)
+            load_environment(actor, [role], [], [workflow])
+            rows = actor.execute("MATCH ()-[r:OIDC_TRUSTS]->() RETURN count(r) AS cnt")
+        assert (rows[0]["cnt"] if rows else 0) == 0
+
 
 # ===========================================================================
 # Cypher 25-selector trap test (DENYblocked edge predicate placement)
@@ -383,6 +412,19 @@ class TestCypherDenyBlockedEdge:
         rules = _small_rules()
         # iam-001 rule id used as the AdminTarget node
         iam_rule_id = "iam-001"
+
+        def _trust_policy(policy_id: str, caller_arn: str) -> PolicyDocument:
+            """Model a valid two-sided trust transition for this fixture."""
+            return PolicyDocument(
+                id=policy_id,
+                statements=[
+                    PolicyStatement(
+                        actions=["sts:AssumeRole"],
+                        resources=["*"],
+                        principals={"AWS": [caller_arn]},
+                    )
+                ],
+            )
 
         # StartRole: can assume CleanMid1, but Deny on assuming BlockedMid
         start_role = IAMPrincipal(
@@ -438,6 +480,9 @@ class TestCypherDenyBlockedEdge:
                     ],
                 )
             ],
+            assume_role_policy=_trust_policy(
+                "trust-blocked-mid", "arn:aws:iam::123456789012:role/start-role"
+            ),
         )
 
         # CleanMid1: can assume CleanMid2; no escalation permissions itself
@@ -459,6 +504,9 @@ class TestCypherDenyBlockedEdge:
                     ],
                 )
             ],
+            assume_role_policy=_trust_policy(
+                "trust-clean-mid1", "arn:aws:iam::123456789012:role/start-role"
+            ),
         )
 
         # CleanMid2: has iam-001 permissions → triggers iam-001 (the AdminTarget rule)
@@ -480,6 +528,9 @@ class TestCypherDenyBlockedEdge:
                     ],
                 )
             ],
+            assume_role_policy=_trust_policy(
+                "trust-clean-mid2", "arn:aws:iam::123456789012:role/clean-mid1"
+            ),
         )
 
         return [start_role, blocked_mid, clean_mid1, clean_mid2], rules, iam_rule_id

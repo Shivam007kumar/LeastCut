@@ -344,15 +344,15 @@ sys.path.insert(0, {str(REPO_ROOT)!r})
 import relate
 conn = relate.connect({str(rl_path)!r}, read_only=True)
 try:
-    rows = conn.execute("MATCH (p:Principal) RETURN count(p) AS cnt")
+    rows = conn.execute("MATCH (p:Principal) RETURN count(p) AS cnt").fetchall()
     principal_count = rows[0]["cnt"] if rows else 0
-    rows = conn.execute("MATCH (r:Rule) RETURN count(r) AS cnt")
+    rows = conn.execute("MATCH (r:Rule) RETURN count(r) AS cnt").fetchall()
     rule_count = rows[0]["cnt"] if rows else 0
     rows = conn.execute(
         "MATCH (p:Principal)-[:CAN_ESCALATE]->(r:Rule) RETURN p.id AS src"
-    )
+    ).fetchall()
     sources = sorted({{row["src"] for row in rows}})
-    rows = conn.execute("MATCH ()-[r]->() RETURN count(r) AS cnt")
+    rows = conn.execute("MATCH ()-[r]->() RETURN count(r) AS cnt").fetchall()
     edge_count = rows[0]["cnt"] if rows else 0
     print(f"principals={{principal_count}}")
     print(f"rules={{rule_count}}")
