@@ -29,6 +29,8 @@ tools:
     mode: local
     toolsets: [default, actions, issues]
 timeout-minutes: 30
+network_allowed:
+  - api.github.com
 strict: true
 imports:
   - uses: shared/daily-audit-base.md

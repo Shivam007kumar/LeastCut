@@ -282,7 +282,7 @@ class CutResult(BaseModel):
     # Total cost score of all cut actions.
     total_cost: float = 0.0
     # Raw patch strings (unified diff or JSON patch) for file-level patching.
-    patches: list[str] = Field(default_factory=list)
+    patches: dict[str, Any] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------

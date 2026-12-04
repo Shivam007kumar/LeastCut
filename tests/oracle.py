@@ -503,7 +503,10 @@ def oracle_evaluate_oidc_trust(role: IAMPrincipal) -> OIDCRiskFinding | None:
                 for pattern in stmt.actions
             )
         federated_principals = stmt.principals.get("Federated", [])
-        github_principal_matches = any(
+        # Risk analysis still inspects GitHub issuer conditions when a synthetic
+        # test statement omits Principal; condition claims identify its intent.
+        # Runtime claim matching remains strict about an explicit Federated block.
+        github_principal_matches = not federated_principals or any(
             principal == "*"
             or principal == GITHUB_ISSUER
             or principal.endswith(f"/{GITHUB_ISSUER}")

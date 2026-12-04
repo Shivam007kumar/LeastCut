@@ -130,7 +130,30 @@ def _action_matches_statement(stmt: Any, action: str) -> bool:
 
 
 def _github_oidc_principal_matches(stmt: Any) -> bool:
-    """Require the Federated Principal to be GitHub's registered OIDC provider."""
+    """
+    True when the statement's Federated Principal is GitHub's registered OIDC
+    provider — or the statement carries no Principal block at all, in which
+    case conditions naming the GitHub issuer still identify it as GitHub OIDC
+    (matching the oracle's detection semantics).
+    """
+    federated = stmt.principals.get("Federated", [])
+    if not federated:
+        return True
+    return any(
+        principal == "*"
+        or principal == GITHUB_ISSUER
+        or principal.endswith(f"/{GITHUB_ISSUER}")
+        for principal in federated
+    )
+
+
+def _strict_github_federated(stmt: Any) -> bool:
+    """
+    Require an explicit GitHub (or wildcard) Federated Principal block.
+
+    Used for claim matching: a trust statement without a Federated principal
+    cannot accept a web-identity token, so it must never match claims.
+    """
     federated = stmt.principals.get("Federated", [])
     return any(
         principal == "*"
@@ -334,7 +357,7 @@ def matches_oidc_claim(
         if (
             stmt.effect == "Deny"
             and _action_matches_statement(stmt, action)
-            and _github_oidc_principal_matches(stmt)
+            and _strict_github_federated(stmt)
             and _eval_condition_block(stmt.conditions, dict(claims), None)
         ):
             return False
@@ -342,7 +365,7 @@ def matches_oidc_claim(
     return any(
         stmt.effect == "Allow"
         and _action_matches_statement(stmt, action)
-        and _github_oidc_principal_matches(stmt)
+        and _strict_github_federated(stmt)
         and _is_github_oidc_statement(stmt.conditions)
         and _eval_condition_block(stmt.conditions, dict(claims), None)
         for stmt in trust_policy.statements

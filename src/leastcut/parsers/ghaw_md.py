@@ -49,11 +49,21 @@ def _extract_bash_allowed(tools_section: Any) -> bool | list[str]:
 def _extract_network_allowed(fm: dict) -> list[str]:
     """
     Extract network_allowed from frontmatter.
-    - string "defaults" → ["defaults"]
-    - dict with allowed: → that list
-    - list → that list directly
-    - None → []
+
+    Cases:
+    - explicit `network_allowed: [...]` list (LeastCut-normalized spelling)
+    - `network: {allowed: [...]}` dict
+    - `network: "defaults"` string → ["defaults"]
+    - `network: [...]` list
+    - absent → []
     """
+    # Explicit normalized key first
+    explicit = fm.get("network_allowed")
+    if isinstance(explicit, list):
+        return [str(n) for n in explicit]
+    if isinstance(explicit, str):
+        return [explicit]
+
     network = fm.get("network")
     if network is None:
         return []
