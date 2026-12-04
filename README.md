@@ -44,10 +44,13 @@ markdown patches, a PR review, and an interactive web explorer.
                        └──────────────────────────────────────────────┘
 ```
 
-**Key safety property.** `compute_rollback_cut` never ships a change that breaks production: the cut
-replaces escalation-enabling policies with grants scoped *exactly* to observed usage, and
-`verify_cut` re-derives the post-cut state from the cut *actions* (not from any pre-baked
-artifacts) before anything is written. Unverified cuts are refused at the CLI safety gate.
+**Key safety property.** `leastcut cut` runs in strict mode by default. It cuts escalation paths
+using Deny-only changes, never creates new `Allow` permissions, and records observed calls that
+were already denied in the source configuration. `verify_cut` re-derives the post-cut state from
+the cut *actions* before anything is written; if a strict cut cannot both remove an escalation
+and preserve originally allowed usage, the CLI refuses to write patched files. `--no-strict` opts
+into legacy grant-synthesis behavior for controlled migration cases. The Python solver function
+keeps `strict=False` as its compatibility default; production CLI use should keep strict mode on.
 
 ## Installation
 
@@ -57,7 +60,8 @@ python3 -m venv .venv                     # Python 3.11 – 3.13
                                           # fastapi, uvicorn, pytest, ruff, …
 ```
 
-Offline by design: no CDN, no network calls. All datasets are vendored under `data/`.
+The core analysis and web explorer run offline and make no network calls. Public repository
+benchmarks are an explicit opt-in workflow that shallow-clones sources into `/tmp`.
 
 ## CLI quickstart
 
@@ -68,7 +72,7 @@ Offline by design: no CDN, no network calls. All datasets are vendored under `da
   --ghaw-dir data/real_scan/workflows \
   --rules-dir data/rules/pathfinding
 
-# 2. Cut: rollback to observed usage, verify, write patches + reports
+# 2. Strict cut: deny-only rollback, verify, write patches + reports
 .venv/bin/leastcut cut \
   --tf-dir data/real_scan/infra \
   --ghaw-dir data/real_scan/workflows \
@@ -76,6 +80,9 @@ Offline by design: no CDN, no network calls. All datasets are vendored under `da
   --out-dir /tmp/leastcut-out \
   --pr-md /tmp/leastcut-out/pr.md \
   --html  /tmp/leastcut-out/report.html
+
+# Opt into legacy grant synthesis only when deliberately reviewing that behavior:
+# .venv/bin/leastcut cut ... --no-strict
 
 # 3. Verify the patched output (0 escalations, usage preserved, owner tags)
 .venv/bin/leastcut verify /tmp/leastcut-out \
@@ -91,7 +98,24 @@ Offline by design: no CDN, no network calls. All datasets are vendored under `da
   --ghaw-dir data/real_scan/workflows \
   --usage data/real_scan/usage/telemetry.jsonl \
   --db data/leastcut.rl --port 8000
+
+# 6. Analyze resolved module/for_each/count values from `terraform show -json`
+terraform show -json tfplan > /tmp/tfplan.json
+.venv/bin/leastcut scan --plan-json /tmp/tfplan.json
+.venv/bin/leastcut cut --plan-json /tmp/tfplan.json --tf-dir infra --out-dir /tmp/leastcut-out
+.venv/bin/leastcut verify --plan-json /tmp/tfplan.json
+
+# 7. Scan a directory containing multiple repositories/projects
+.venv/bin/leastcut bulk-scan ./repos \
+  --rules-dir data/rules/pathfinding \
+  --json-out /tmp/leastcut-bulk.json \
+  --fail-on-findings
 ```
+
+`--plan-json` consumes the resolved `planned_values` produced by Terraform and is preferred when
+HCL uses modules, `for_each`, `count`, or nontrivial local merges. When cutting from a plan, also
+pass `--tf-dir` to provide the original `.tf` source files needed to write patches; a plan JSON
+alone is a read-only analysis input.
 
 The explorer has no authentication and binds to `127.0.0.1` by default. Keep it
 on loopback; setting `--host` to a network interface exposes the scan data to
@@ -121,6 +145,12 @@ Tampered or emptied cut actions fail verification and the CLI refuses to write f
 
 ## Verified benchmark (measured, not estimated)
 
+The offline fixture benchmark is in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md). The public
+repository and 5,000-principal measurements are in
+[`benchmarks/PUBLIC_RESULTS.md`](benchmarks/PUBLIC_RESULTS.md); source clones remain outside git
+under `/tmp/leastcut_real_bench`. Results distinguish parser output from a live AWS account scan
+and name the static HCL constructs that need `--plan-json`.
+
 From `benchmarks/RESULTS.md` (deterministic run, evaluation instant 2026-12-03T00:00:00Z):
 
 | Metric | Value |
@@ -139,6 +169,32 @@ From `benchmarks/RESULTS.md` (deterministic run, evaluation instant 2026-12-03T0
 | Unpinned action references found | 122 |
 
 Re-run it yourself: `.venv/bin/python benchmarks/run_benchmarks.py`.
+
+Re-run the optional public proof pass after cloning the repositories listed in
+`benchmarks/PUBLIC_RESULTS.md`: `.venv/bin/python benchmarks/run_public_stress.py`.
+
+## Scope & Known Boundaries
+
+LeastCut focuses on source-level AWS identity-policy escalation paths, GitHub `gh-aw` workflow
+trust, observed-use preservation, and verified cut suggestions. It is complementary to broader
+account and policy auditors:
+
+- [PMapper](https://github.com/nccgroup/PMapper) builds an AWS account IAM graph and analyzes
+  reachable privilege escalation and alternate paths. LeastCut emphasizes a source/plan input and
+  a verified, usage-aware rollback proposal.
+- [Cloudsplaining](https://github.com/salesforce/cloudsplaining) reports risk-prioritized IAM
+  policy findings such as over-permissive access. LeastCut emphasizes escalation chains across IAM
+  and agent workflows plus the verified cut workflow.
+- [Prowler](https://github.com/prowler-cloud/prowler) runs broad cloud security posture and
+  compliance checks and also offers attack-path integrations. LeastCut is narrower and focuses on
+  IAM escalation analysis, `gh-aw`, and cut verification.
+
+LeastCut currently does not model organization Service Control Policies (SCPs), S3 or KMS resource
+policies, or live attribute-based access-control (ABAC) evaluation across deployed resources. These
+are explicit v2 scope items. Static Terraform HCL parsing cannot expand arbitrary modules,
+`for_each`, `count`, or all local-expression merges; use `terraform show -json` and `--plan-json`
+for Terraform-resolved values. A plan is still only a plan snapshot, not proof of the live AWS
+account state.
 
 ## Tests
 
@@ -160,15 +216,15 @@ multi-plane scenario in `data/real_scan/`.
 src/leastcut/
   models.py       Pydantic v2 domain models
   evaluator/      iam_eval · oidc_trust · states
-  parsers/        rules · terraform_hcl · iam_json · ghaw_md · ghaw_lock · usage
+  parsers/        rules · terraform_hcl · terraform_plan_json · iam_json · ghaw_md · ghaw_lock · usage
   graph/          actor (single-writer thread) · schema · loader · queries (Cypher 25)
   solver/         pathfinder · diff · rollback_cut · verify_cut · patchgen
   report/         pr_markdown · html_report (jinja2 autoescape)
   web/            FastAPI server (create_app)
-  cli.py          leastcut scan|cut|verify|audit|serve  (entry: leastcut.cli:app)
+  cli.py          leastcut scan|cut|verify|audit|bulk-scan|serve
 web/              index.html · app.js · styles.css (offline vanilla explorer)
 data/             rules/ · datasets/ (iam-vulnerable, ghaw-samples) · real_scan/
-benchmarks/       run_benchmarks.py · RESULTS.md
+benchmarks/       run_benchmarks.py · run_public_stress.py · RESULTS.md · PUBLIC_RESULTS.md
 tests/            oracle + 8 frozen suites + web/E2E suite
 ```
 

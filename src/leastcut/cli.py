@@ -18,6 +18,8 @@ Entrypoint: leastcut = "leastcut.cli:app"
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
 from typing import Annotated
@@ -46,6 +48,7 @@ from leastcut.parsers.ghaw_md import parse_ghaw_markdown
 from leastcut.parsers.iam_json import parse_iam_authorization_details
 from leastcut.parsers.rules import load_pathfinding_rules
 from leastcut.parsers.terraform_hcl import parse_terraform_dir
+from leastcut.parsers.terraform_plan_json import parse_terraform_plan_json
 from leastcut.parsers.usage import parse_usage_jsonl
 from leastcut.report.html_report import render_html_report
 from leastcut.report.pr_markdown import render_pr_markdown
@@ -113,10 +116,15 @@ def _load_iam_json_file(path: Path) -> tuple[list[IAMPrincipal], list]:
 
 
 def _load_principals(
-    tf_dir: Path | None, iam_json: Path | None
+    tf_dir: Path | None, iam_json: Path | None, plan_json: Path | None = None
 ) -> list[IAMPrincipal]:
     principals: list[IAMPrincipal] = []
-    if tf_dir is not None:
+    if plan_json is not None:
+        # A saved plan is authoritative: its resolved resource values replace
+        # source-HCL evaluation, avoiding duplicate principals.
+        planned_principals, _ = parse_terraform_plan_json(Path(plan_json))
+        principals.extend(planned_principals)
+    elif tf_dir is not None:
         ps, _ = parse_terraform_dir(Path(tf_dir), variables=_TF_VARS)
         principals.extend(ps)
     if iam_json is not None:
@@ -153,10 +161,11 @@ def _scan_state(
     iam_json: Path | None,
     ghaw_dir: Path | None,
     usage_path: Path | None,
+    plan_json: Path | None = None,
 ) -> tuple:
     """Load every pipeline component from disk. Returns real parsed data."""
     rules = _load_rules(rules_dir)
-    principals = _load_principals(tf_dir, iam_json)
+    principals = _load_principals(tf_dir, iam_json, plan_json)
     workflows, lock_jobs = _load_workflows(ghaw_dir)
     usage = _load_usage(usage_path)
     return rules, principals, workflows, lock_jobs, usage
@@ -278,6 +287,10 @@ def scan(
     usage: Annotated[
         Path | None, typer.Option(help="observed-usage JSONL file")
     ] = None,
+    plan_json: Annotated[
+        Path | None,
+        typer.Option(help="terraform show -json plan file (resolved modules/resources)"),
+    ] = None,
     db: Annotated[
         str, typer.Option(help="RelateDB path (:memory: or a .rl file)")
     ] = ":memory:",
@@ -287,7 +300,7 @@ def scan(
 ) -> None:
     """Scan IAM + gh-aw sources for escalations, OIDC risks, and governance gaps."""
     rules, principals, workflows, lock_jobs, usages = _scan_state(
-        rules_dir, tf_dir, iam_json, ghaw_dir, usage
+        rules_dir, tf_dir, iam_json, ghaw_dir, usage, plan_json
     )
 
     if not principals and not workflows:
@@ -343,6 +356,14 @@ def cut(
     ghaw_dir: Annotated[Path | None, typer.Option()] = None,
     rules_dir: Annotated[Path, typer.Option()] = Path("data/rules/pathfinding"),
     usage: Annotated[Path | None, typer.Option(help="observed-usage JSONL")] = None,
+    plan_json: Annotated[
+        Path | None,
+        typer.Option(help="terraform show -json plan file (resolved modules/resources)"),
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict/--no-strict", help="refuse to add permissions absent before the cut"),
+    ] = True,
     out_dir: Annotated[
         Path | None, typer.Option(help="directory to write patched files")
     ] = None,
@@ -356,7 +377,7 @@ def cut(
 ) -> None:
     """Run the full rollback-cut pipeline with a hard verification safety gate."""
     rules, principals, workflows, lock_jobs, usages = _scan_state(
-        rules_dir, tf_dir, iam_json, ghaw_dir, usage
+        rules_dir, tf_dir, iam_json, ghaw_dir, usage, plan_json
     )
 
     if not principals and not workflows:
@@ -370,7 +391,7 @@ def cut(
         principals, rules, workflows, now_iso=DEFAULT_NOW
     )
 
-    cut_result = compute_rollback_cut(principals, rules, usages, workflows)
+    cut_result = compute_rollback_cut(principals, rules, usages, workflows, strict=strict)
     report = verify_cut(
         cut_result, principals, rules, usages, original_workflows=workflows
     )
@@ -387,7 +408,17 @@ def cut(
         "verified" if report.verified else "ROLLED BACK / NOT VERIFIED",
     )
     t.add_row("Broken usages", str(len(report.broken_usages)))
+    t.add_row("Strict mode", "enabled" if strict else "disabled")
+    t.add_row("Unsatisfied pre-cut usage", str(len(cut_result.unsatisfied_usages)))
     out.print(t)
+
+    if cut_result.unsatisfied_usages:
+        err.print(
+            "[yellow]Strict cut did not invent permissions. These observations "
+            "were already denied in the source state:[/yellow]"
+        )
+        for warning in cut_result.unsatisfied_usages:
+            err.print(f"[yellow]  • {warning}[/yellow]")
 
     if db != ":memory:":
         with GraphActor(db) as actor:
@@ -476,17 +507,29 @@ def cut(
 @app.command()
 def verify(
     target: Annotated[
-        Path, typer.Argument(help="directory of patched files, or a .rl graph")
-    ],
+        Path | None, typer.Argument(help="patched directory, .rl graph, or omit when using --plan-json")
+    ] = None,
     rules_dir: Annotated[Path, typer.Option()] = Path("data/rules/pathfinding"),
     usage: Annotated[Path | None, typer.Option()] = None,
+    plan_json: Annotated[
+        Path | None,
+        typer.Option(help="terraform show -json plan file (resolved modules/resources)"),
+    ] = None,
 ) -> None:
     """Verify a patched target (or .rl graph): 0 escalations + 100% usage."""
     rules = _load_rules(rules_dir)
     usages = _load_usage(usage)
-    target = Path(target)
+    if target is None and plan_json is None:
+        err.print("[red]Pass a target directory/.rl graph or --plan-json.[/red]")
+        raise typer.Exit(code=2)
 
-    if target.suffix == ".rl":
+    if plan_json is not None:
+        principals, _ = parse_terraform_plan_json(Path(plan_json))
+        target = None
+    else:
+        target = Path(target)
+
+    if target is not None and target.suffix == ".rl":
         with GraphActor(str(target)) as actor:
             paths = query_escalation_paths(actor)
             counts = query_node_counts(actor)
@@ -502,7 +545,12 @@ def verify(
         out.print("[green]Verified: 0 escalation paths.[/green]")
         return
 
-    principals, _ = parse_terraform_dir(target, variables=_TF_VARS) if target.is_dir() else _load_iam_json_file(target)
+    if plan_json is None:
+        principals, _ = (
+            parse_terraform_dir(target, variables=_TF_VARS)
+            if target is not None and target.is_dir()
+            else _load_iam_json_file(target)
+        )
 
     escalations: list[tuple] = []
     for p in principals:
@@ -655,6 +703,187 @@ def audit(
             raise typer.Exit(code=1)
     else:
         out.print("[green]Audit clean.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# leastcut bulk-scan
+# ---------------------------------------------------------------------------
+
+
+_SKIP_PROJECT_DIRS = {".git", ".terraform", ".venv", "venv", "node_modules", "vendor"}
+
+
+def _has_direct_scan_sources(path: Path) -> bool:
+    if any(path.glob("*.tf")) or (path / "plan.json").is_file():
+        return True
+    workflows = path / ".github" / "workflows"
+    if workflows.is_dir() and any(workflows.glob("*.md")):
+        return True
+    return any(path.glob("*.md")) and any(path.glob("*.lock.yml"))
+
+
+def _discover_project_roots(root: Path) -> list[Path]:
+    """Find repo roots, stopping descent once a source project is identified."""
+    root = root.resolve()
+    found: list[Path] = []
+
+    def walk(path: Path) -> None:
+        if path.name in _SKIP_PROJECT_DIRS:
+            return
+        if path != root and (path / ".git").exists():
+            found.append(path)
+            return
+        if _has_direct_scan_sources(path):
+            found.append(path)
+            return
+        try:
+            children = sorted(
+                child for child in path.iterdir()
+                if child.is_dir() and child.name not in _SKIP_PROJECT_DIRS
+            )
+        except OSError:
+            return
+        for child in children:
+            walk(child)
+
+    if (root / ".git").exists() or _has_direct_scan_sources(root):
+        found.append(root)
+    else:
+        walk(root)
+    return found
+
+
+def _project_files(repo: Path) -> tuple[list[Path], list[Path], list[Path]]:
+    """Return (plan JSONs, Terraform directories, gh-aw markdown files)."""
+    plans: list[Path] = []
+    tf_dirs: set[Path] = set()
+    workflow_files: list[Path] = []
+    for current, dirnames, filenames in os.walk(repo):
+        dirnames[:] = sorted(name for name in dirnames if name not in _SKIP_PROJECT_DIRS)
+        current_path = Path(current)
+        for filename in filenames:
+            path = current_path / filename
+            if filename == "plan.json":
+                plans.append(path)
+            elif path.suffix == ".tf":
+                tf_dirs.add(path.parent)
+            elif path.suffix == ".md":
+                parts = path.relative_to(repo).parts
+                is_gh_aw = "gh-aw" in parts or (
+                    ".github" in parts and "workflows" in parts
+                )
+                has_lock = path.with_suffix(".lock.yml").is_file()
+                if is_gh_aw or has_lock:
+                    workflow_files.append(path)
+    return sorted(plans), sorted(tf_dirs), sorted(workflow_files)
+
+
+def _bulk_scan_project(repo: Path, rules) -> dict[str, object]:
+    plans, tf_dirs, workflow_paths = _project_files(repo)
+    principals: list[IAMPrincipal] = []
+    workflows: list[WorkflowSpec] = []
+    lock_jobs: dict[str, list] = {}
+    parse_errors = 0
+
+    if plans:
+        for plan in plans:
+            try:
+                planned, _ = parse_terraform_plan_json(plan)
+                principals.extend(planned)
+            except Exception as exc:  # noqa: BLE001 - report per-repo parse failures
+                parse_errors += 1
+                err.print(f"[yellow]{plan}: {exc}[/yellow]")
+    else:
+        for tf_dir in tf_dirs:
+            try:
+                parsed, _ = parse_terraform_dir(tf_dir, variables=_TF_VARS)
+                principals.extend(parsed)
+            except Exception as exc:  # noqa: BLE001 - report per-repo parse failures
+                parse_errors += 1
+                err.print(f"[yellow]{tf_dir}: {exc}[/yellow]")
+
+    unique_principals: dict[str, IAMPrincipal] = {}
+    for principal in principals:
+        unique_principals.setdefault(principal.id, principal)
+    principals = list(unique_principals.values())
+
+    for md_path in workflow_paths:
+        try:
+            workflow = parse_ghaw_markdown(md_path)
+            workflows.append(workflow)
+            lock_path = md_path.with_suffix(".lock.yml")
+            if lock_path.is_file():
+                lock_jobs[workflow.id] = parse_ghaw_lock(lock_path)
+        except Exception as exc:  # noqa: BLE001 - keep scanning sibling workflows
+            parse_errors += 1
+            err.print(f"[yellow]{md_path}: {exc}[/yellow]")
+
+    attack_paths = find_attack_paths(principals, rules, workflows, now_iso=DEFAULT_NOW)
+    escalations, oidc_findings, unpinned, missing_owner = _audit_findings(
+        principals, workflows, lock_jobs, [], rules
+    )
+    # OIDC risks and escalation pairs are separate columns; escalations are
+    # represented by path count in the table.
+    _ = escalations
+    return {
+        "repo": repo.name if repo.name else str(repo),
+        "path": str(repo),
+        "principals": len(principals),
+        "workflows": len(workflows),
+        "pre_cut_paths": len(attack_paths),
+        "oidc_risks": len(oidc_findings),
+        "unpinned_actions": len(unpinned),
+        "finops_missing_owners": len(missing_owner),
+        "parse_errors": parse_errors,
+    }
+
+
+@app.command("bulk-scan")
+def bulk_scan(
+    root_dir: Annotated[Path, typer.Argument(help="root containing repositories/projects")],
+    rules_dir: Annotated[Path, typer.Option(help="pathfinding.cloud rules directory")] = Path("data/rules/pathfinding"),
+    json_out: Annotated[Path | None, typer.Option("--json-out", help="write machine-readable scan results")] = None,
+    fail_on_findings: Annotated[bool, typer.Option("--fail-on-findings", help="exit 1 if any findings or parse errors exist")] = False,
+) -> None:
+    """Scan Terraform/plan JSON and gh-aw sources across multiple projects."""
+    root = Path(root_dir)
+    if not root.is_dir():
+        err.print(f"[red]Project root is not a directory: {root}[/red]")
+        raise typer.Exit(code=2)
+    rules = _load_rules(Path(rules_dir))
+    repos = _discover_project_roots(root)
+    rows = [_bulk_scan_project(repo, rules) for repo in repos]
+
+    table = Table(title="Multi-Repository Security Scan")
+    for column in (
+        "Repo", "Principals", "Workflows", "Pre-Cut Paths", "OIDC Risks",
+        "Unpinned Actions", "FinOps Missing Owners", "Parse Errors",
+    ):
+        table.add_column(column)
+    for row in rows:
+        table.add_row(
+            str(row["repo"]), str(row["principals"]), str(row["workflows"]),
+            str(row["pre_cut_paths"]), str(row["oidc_risks"]),
+            str(row["unpinned_actions"]), str(row["finops_missing_owners"]),
+            str(row["parse_errors"]),
+        )
+    if not rows:
+        table.add_row("No projects found", "0", "0", "0", "0", "0", "0", "0")
+    out.print(table)
+
+    if json_out is not None:
+        target = Path(json_out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+        out.print(f"[green]JSON results written to {target}[/green]")
+
+    findings = any(
+        int(row[key]) > 0
+        for row in rows
+        for key in ("pre_cut_paths", "oidc_risks", "unpinned_actions", "finops_missing_owners", "parse_errors")
+    )
+    if findings and fail_on_findings:
+        raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------------------

@@ -316,6 +316,7 @@ class TestCLICut:
             app,
             [
                 "cut",
+                "--no-strict",  # legacy synthetic fixture observes an ungranted S3 call
                 "--tf-dir", str(TOOL_TESTING_DIR),
                 "--rules-dir", str(RULES_DIR),
                 "--usage", str(usage_path),
@@ -359,6 +360,7 @@ class TestCLICut:
             app,
             [
                 "cut",
+                "--no-strict",  # legacy synthetic fixture observes an ungranted S3 call
                 "--tf-dir", str(TOOL_TESTING_DIR),
                 "--rules-dir", str(RULES_DIR),
                 "--usage", str(usage_path),

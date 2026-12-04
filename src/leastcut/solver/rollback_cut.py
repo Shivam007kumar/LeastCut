@@ -1,23 +1,16 @@
-"""
-Minimum-cost rollback cut solver.
+"""Minimum-cost rollback cut solver.
 
-compute_rollback_cut finds the cheapest set of CutActions that:
-  1. Removes ALL escalation paths (direct, assume-chain, cross-plane OIDC)
-  2. Preserves 100% of ObservedUsage (iam_calls, tools_used, domains_used)
-  3. Trims unused toolsets and network domains from WorkflowSpecs
-  4. Flags Bedrock/AgentCore principals without an owner email tag
+`compute_rollback_cut(..., strict=False)` retains the legacy grant-list
+replacement behavior for compatibility. Production CLI calls use
+`strict=True`: they add targeted Deny statements only, never synthesize new
+Allow permissions, and record usage that was already denied before the cut.
+The verifier decides whether the resulting state both removes escalation and
+preserves originally allowed usage; the CLI writes patches only on success.
 
-Rollback semantics: for each escalating principal, every attached and inline
-policy is REPLACED with a grant-list policy that allows exactly the observed
-usage ((action, resource) pairs from ObservedUsage), or an empty statement
-list when the principal has no observed usage. This severs every escalation
-permission not backed by observed usage while guaranteeing usage survival —
-even when the observed usage was never present in the original policy (the
-rollback grants it).
-
-The replacement is recorded as a `replace_policy` CutAction (so verify_cut can
-re-derive the post-cut state from actions alone, defeating tampering) and as a
-modified PolicyDocument (so the oracle and patchgen see the same result).
+Both modes trim unused workflow toolsets and network domains and flag
+Bedrock/AgentCore principals without a valid owner email tag. Cut effects are
+represented by actions so `verify_cut` re-derives post-cut state instead of
+trusting cached modified policies.
 """
 
 from __future__ import annotations
@@ -264,6 +257,110 @@ def _resolve_principal(
     return actions, modified
 
 
+def _resolve_principal_strict(
+    principal: IAMPrincipal,
+    rules: list[EscalationRule],
+    usages: list[ObservedUsage],
+) -> tuple[list[CutAction], list[PolicyDocument]]:
+    """Cut escalation permissions with Deny-only edits and no new grants."""
+    triggered = find_principal_escalations(principal, rules, now_iso=DEFAULT_NOW)
+    if not triggered:
+        return [], []
+
+    allowed_usage: dict[str, list[str]] = {}
+    for action, resource in _used_calls_for(principal.id, usages):
+        request = EvalRequest(
+            principal_id=principal.id,
+            action=action,
+            resource=resource,
+        )
+        if evaluate_action(principal, request, now_iso=DEFAULT_NOW).allowed:
+            allowed_usage.setdefault(action.lower(), [])
+            if resource not in allowed_usage[action.lower()]:
+                allowed_usage[action.lower()].append(resource)
+
+    actions: list[CutAction] = []
+    current = principal
+    added_denies: set[tuple[str, tuple[str, ...]]] = set()
+    for rule in triggered:
+        if not check_escalation_rule(current, rule, now_iso=DEFAULT_NOW):
+            continue
+        for required in rule.required_permissions:
+            permission = required.permission
+            retained = tuple(allowed_usage.get(permission.lower(), []))
+            # A wildcard observation cannot be narrowed without breaking that
+            # observation. Leave it intact; verification will reject any cut
+            # that still has an escalation path.
+            if "*" in retained:
+                continue
+            key = (permission.lower(), retained)
+            if key in added_denies:
+                continue
+            added_denies.add(key)
+            details: dict[str, object] = {"action": permission, "resource": "*"}
+            if retained:
+                details["not_resources"] = list(retained)
+            action = CutAction(
+                action_type="add_deny",
+                target_id=principal.id,
+                details=details,
+                cost=1.0,
+            )
+            actions.append(action)
+            current = apply_cut_action_to_principal(current, action)
+
+    return actions, []
+
+
+def _strict_unsatisfied_usages(
+    principals: list[IAMPrincipal],
+    workflows: list[WorkflowSpec],
+    usages: list[ObservedUsage],
+) -> list[str]:
+    """Describe observations that were not permitted in the source state."""
+    principal_map = {p.id: p for p in principals}
+    workflow_map = {w.id: w for w in workflows}
+    unsatisfied: list[str] = []
+    seen: set[str] = set()
+
+    for usage in usages:
+        principal = principal_map.get(usage.principal_or_workflow_id)
+        if principal is not None:
+            for action, resource in usage.iam_calls:
+                request = EvalRequest(
+                    principal_id=principal.id,
+                    action=action,
+                    resource=resource,
+                )
+                if not evaluate_action(principal, request, now_iso=DEFAULT_NOW).allowed:
+                    message = (
+                        f"{principal.id}: {action} on {resource} was denied before the cut"
+                    )
+                    if message not in seen:
+                        unsatisfied.append(message)
+                        seen.add(message)
+
+        workflow = workflow_map.get(usage.principal_or_workflow_id)
+        if workflow is not None:
+            for tool in usage.tools_used:
+                covered = tool in workflow.toolsets or workflow.bash_allowed is True or (
+                    isinstance(workflow.bash_allowed, list) and "*" in workflow.bash_allowed
+                )
+                if not covered:
+                    message = f"{workflow.id}: tool {tool} was not allowed before the cut"
+                    if message not in seen:
+                        unsatisfied.append(message)
+                        seen.add(message)
+            for domain in usage.domains_used:
+                if domain not in workflow.network_allowed:
+                    message = f"{workflow.id}: domain {domain} was not allowed before the cut"
+                    if message not in seen:
+                        unsatisfied.append(message)
+                        seen.add(message)
+
+    return unsatisfied
+
+
 # ---------------------------------------------------------------------------
 # Workflow trimming
 # ---------------------------------------------------------------------------
@@ -353,17 +450,24 @@ def compute_rollback_cut(
     rules: list[EscalationRule],
     usages: list[ObservedUsage],
     workflows: list[WorkflowSpec] | None = None,
+    strict: bool = False,
 ) -> CutResult:
     """
-    Compute a minimum-cost CutResult that blocks all escalations while
-    preserving 100% of ObservedUsage.
+    Compute a rollback cut. Strict mode makes no new Allow grants; the verifier
+    reports originally denied usage and any trade-off that prevents a valid
+    cut. Non-strict mode retains historical grant synthesis and remains the
+    compatibility default for Python callers.
     """
     wfs = list(workflows or [])
     all_actions: list[CutAction] = []
     modified_policies: list[PolicyDocument] = []
+    unsatisfied_usages = _strict_unsatisfied_usages(principals, wfs, usages) if strict else []
 
     for p in principals:
-        p_actions, p_modified = _resolve_principal(p, rules, usages, principals)
+        if strict:
+            p_actions, p_modified = _resolve_principal_strict(p, rules, usages)
+        else:
+            p_actions, p_modified = _resolve_principal(p, rules, usages, principals)
         all_actions.extend(p_actions)
         for pol in p_modified:
             if not any(existing.id == pol.id for existing in modified_policies):
@@ -398,4 +502,5 @@ def compute_rollback_cut(
             f"{a.action_type} on {a.target_id}"
             for a in all_actions
         ],
+        unsatisfied_usages=unsatisfied_usages,
     )

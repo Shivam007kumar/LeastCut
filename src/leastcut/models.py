@@ -284,6 +284,8 @@ class CutResult(BaseModel):
     total_cost: float = 0.0
     # Raw patch strings (unified diff or JSON patch) for file-level patching.
     patches: dict[str, Any] = Field(default_factory=dict)
+    # Usage observations that were already denied before a strict cut began.
+    unsatisfied_usages: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

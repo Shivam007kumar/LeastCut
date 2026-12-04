@@ -253,6 +253,7 @@ class TestEndToEndScenario:
             app,
             [
                 "cut",
+                "--no-strict",  # preserve the legacy policy-replacement patch fixture
                 "--tf-dir", str(INFRA),
                 "--ghaw-dir", str(WORKFLOWS),
                 "--rules-dir", str(RULES_DIR),
