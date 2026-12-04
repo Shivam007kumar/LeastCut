@@ -229,11 +229,26 @@ def _patch_tf_policy_body(
     if header_idx == -1:
         return original_text
 
-    # Find 'policy = jsonencode(' after the header (within ~4 KB)
+    # Find 'policy = jsonencode(' after the header (within ~8 KB).
+    # Negative lookbehind so 'assume_role_policy = jsonencode(' does NOT match.
     window = original_text[header_idx : header_idx + 8192]
-    m = re.search(r"policy\s*=\s*jsonencode\(", window)
-    if not m:
-        return original_text
+    m = re.search(r"(?<![A-Za-z_])policy\s*=\s*jsonencode\(", window)
+    if m is None:
+        # Data-source policy reference: policy = data.aws_iam_policy_document.NAME.json
+        # Replace the reference with an inline jsonencode body.
+        m2 = re.search(
+            r"(?<![A-Za-z_])policy\s*=\s*data\.aws_iam_policy_document\.[\w-]+\.json",
+            window,
+        )
+        if m2 is None:
+            return original_text
+        new_body = _statements_to_hcl_jsonencode(new_statements)
+        return (
+            original_text[: m2.start() + header_idx]
+            + "policy = "
+            + new_body
+            + original_text[m2.end() + header_idx :]
+        )
 
     open_paren_rel = m.end() - 1  # position of '('
     close_rel = _find_jsonencode_end(window, open_paren_rel)

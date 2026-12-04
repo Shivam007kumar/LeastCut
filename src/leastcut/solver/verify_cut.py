@@ -67,19 +67,27 @@ def verify_cut(
     # ── State B: modified_policies-replaced (oracle-compatible) ───────────
     if cut.modified_policies:
         modified_policy_map = {pol.id: pol for pol in cut.modified_policies}
-        usage_principals = [
-            p.model_copy(update={
-                "attached_policies": [
-                    modified_policy_map.get(pol.id, pol)
-                    for pol in p.attached_policies
-                ],
-                "inline_policies": [
-                    modified_policy_map.get(pol.id, pol)
-                    for pol in p.inline_policies
-                ],
-            })
-            for p in original_principals
-        ]
+        usage_principals = []
+        for p in original_principals:
+            new_attached = [
+                modified_policy_map.get(pol.id, pol)
+                for pol in p.attached_policies
+            ]
+            new_inline = [
+                modified_policy_map.get(pol.id, pol)
+                for pol in p.inline_policies
+            ]
+            # Attach LeastCut grant policies (usage fulfillment for
+            # principals that had no policies of their own).
+            grant_pol = modified_policy_map.get(f"leastcut-grants-{p.id}")
+            if grant_pol is not None:
+                new_inline = list(new_inline) + [grant_pol]
+            usage_principals.append(
+                p.model_copy(update={
+                    "attached_policies": new_attached,
+                    "inline_policies": new_inline,
+                })
+            )
     else:
         usage_principals = action_principals
 

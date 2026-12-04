@@ -190,6 +190,17 @@ def _trim_domain(wf: WorkflowSpec, domain: str) -> WorkflowSpec:
     return wf.model_copy(update={"network_allowed": new_domains})
 
 
+def _grant_usage_policy(principal: IAMPrincipal, statements: list[PolicyStatement]) -> IAMPrincipal:
+    """Return a new principal with an inline LeastCut grant policy appended."""
+    grant_pol = PolicyDocument(
+        id=f"leastcut-grants-{principal.id}",
+        name=f"LeastCutRollbackGrants-{principal.name}",
+        statements=list(statements),
+    )
+    new_inline = list(principal.inline_policies) + [grant_pol]
+    return principal.model_copy(update={"inline_policies": new_inline})
+
+
 # ---------------------------------------------------------------------------
 # Public API: apply_cut_action
 # ---------------------------------------------------------------------------
@@ -237,6 +248,13 @@ def apply_cut_action_to_principal(
             for s in action.details.get("statements", [])
         ]
         return _replace_policy_on_principal(principal, pol_id, stmts)
+
+    if action.action_type == "grant_usage":
+        stmts = [
+            PolicyStatement(**s) if isinstance(s, dict) else s
+            for s in action.details.get("statements", [])
+        ]
+        return _grant_usage_policy(principal, stmts)
 
     if action.action_type in ("add_owner_tag", "pin_oidc_sub"):
         # Metadata-only actions: no structural change to the principal model

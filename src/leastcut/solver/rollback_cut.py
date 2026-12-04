@@ -180,6 +180,34 @@ def _resolve_principal(
     all_policy_docs = list(principal.attached_policies) + list(principal.inline_policies)
     seen_policy_ids: set[str] = set()
 
+    if not all_policy_docs:
+        # No policies at all: grant observed usage via a new inline policy.
+        grants = _grant_statements(principal.id, usages)
+        grant_pol = PolicyDocument(
+            id=f"leastcut-grants-{principal.id}",
+            name=f"LeastCutRollbackGrants-{principal.name}",
+            statements=list(grants),
+        )
+        modified.append(grant_pol)
+        actions.append(CutAction(
+            action_type="grant_usage",
+            target_id=principal.id,
+            details={
+                "statements": [
+                    {
+                        "sid": s.sid,
+                        "effect": s.effect,
+                        "actions": s.actions,
+                        "resources": s.resources,
+                    }
+                    for s in grants
+                ],
+            },
+            cost=1.0,
+        ))
+        current = apply_cut_action_to_principal(current, actions[-1])
+        return actions, modified
+
     for doc in all_policy_docs:
         if doc.id in seen_policy_ids:
             continue
