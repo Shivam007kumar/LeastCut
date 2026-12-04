@@ -185,10 +185,15 @@ body {
 .stat-value.safe   { color: var(--verdigris); }
 .stat-value.warn   { color: var(--amber); }
 
+.stat.active-danger { background: color-mix(in srgb, var(--crimson-tint) 48%, var(--paper)); }
+.stat.active-warn   { background: color-mix(in srgb, var(--amber-tint) 58%, var(--paper)); }
+.stat.active-safe   { background: color-mix(in srgb, var(--verdigris-tint) 62%, var(--paper)); }
+
 /* ── Main two-panel layout ───────────────────────────────────────────── */
 
 .workbench {
   display: flex;
+  flex-direction: row;
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -196,10 +201,11 @@ body {
 
 /* Graph panel */
 .graph-panel {
-  flex: 1;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-width: 0;
+  height: 100%;
   border-right: 1px solid var(--rule);
 }
 
@@ -279,11 +285,13 @@ body {
 /* ── Inspector rail ──────────────────────────────────────────────────── */
 
 .inspector-rail {
-  width: 300px;
-  flex-shrink: 0;
+  flex: 0 0 clamp(320px, 34vw, 440px);
+  width: clamp(320px, 34vw, 440px);
+  height: 100%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  border-top: none;
 }
 
 .inspector-header {
@@ -318,6 +326,7 @@ body {
 
 .inspector-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 0.75rem 1rem;
 }
@@ -337,7 +346,8 @@ body {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink);
-  word-break: break-all;
+  overflow-wrap: break-word;
+  word-break: normal;
   margin: 0 0 0.75rem;
   line-height: 1.4;
 }
@@ -375,7 +385,8 @@ body {
   font-size: 11px;
   font-family: var(--mono);
   color: var(--ink);
-  word-break: break-all;
+  overflow-wrap: break-word;
+  word-break: normal;
   padding: 2px 0;
 }
 
@@ -393,7 +404,8 @@ body {
   color: var(--ink);
   padding: 3px 0;
   border-top: 1px solid var(--rule);
-  word-break: break-all;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .edge-type-label {
@@ -491,11 +503,17 @@ body {
   stroke-linecap: round;
 }
 
-.edge-CAN_ESCALATE   { stroke: var(--crimson);   stroke-width: 2; }
+.edge-CAN_ESCALATE   { stroke: var(--crimson);   stroke-width: 2.5; }
 .edge-ASSUMES        { stroke: var(--slate);      stroke-width: 1.5; stroke-dasharray: 5 3; }
-.edge-OIDC_TRUSTS    { stroke: var(--amber);      stroke-width: 1.5; stroke-dasharray: 2 3; }
-.edge-CUT_REMOVED    { stroke: var(--cut-rule);   stroke-width: 1.5; stroke-dasharray: 6 3; opacity: 0.6; }
-.edge-OBSERVED_USAGE { stroke: var(--verdigris);  stroke-width: 1; stroke-dasharray: 1 4; }
+.edge-OIDC_TRUSTS    { stroke: var(--amber);      stroke-width: 2; }
+.edge-CUT_REMOVED    { stroke: var(--cut-rule);   stroke-width: 1; stroke-dasharray: 4 4; opacity: 0.22; }
+.edge-OBSERVED_USAGE { stroke: var(--verdigris);  stroke-width: 1.2; stroke-dasharray: 1 4; opacity: 0.62; }
+
+#graph[data-mode="after"] .edge-OBSERVED_USAGE {
+  stroke-width: 2.2;
+  stroke-dasharray: none;
+  opacity: 1;
+}
 
 .edge-path.dim { opacity: 0.08; }
 
@@ -519,12 +537,13 @@ body {
   border: 1px solid var(--rule);
   border-radius: var(--radius);
   padding: 0 0.75rem;
-  height: 24px;
+  height: 28px;
   font-family: var(--sans);
   font-size: 11px;
   color: var(--ink);
   cursor: pointer;
   transition: background 100ms;
+  margin-left: 0.5rem;
 }
 
 .btn-patches:hover { background: var(--canvas); }
@@ -541,10 +560,19 @@ body {
 /* ── Patch drawer ────────────────────────────────────────────────────── */
 
 .patch-drawer {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 28px;
+  max-height: 48vh;
+  overflow: hidden;
+  z-index: 20;
   border-top: 1px solid var(--rule);
   background: var(--paper);
-  flex-shrink: 0;
+  box-shadow: 0 -4px 24px rgba(28,25,23,.12);
 }
+
+.patch-drawer[hidden] { display: none; }
 
 .patch-tabs {
   display: flex;
@@ -573,7 +601,7 @@ body {
 }
 
 .patch-body {
-  max-height: 36vh;
+  max-height: calc(48vh - 44px);
   overflow-y: auto;
   padding: 0.75rem 1.25rem;
 }
@@ -650,28 +678,354 @@ details[open] .patch-file summary::before { content: "▼"; }
   #graph.fading { opacity: 0; }
 }
 
-/* ── Responsive ──────────────────────────────────────────────────────── */
+/* ── 100vh single-screen workbench ──────────────────────────────────── */
 
-@media (max-width: 700px) {
-  .inspector-rail {
-    width: 100%;
-    min-height: 220px;
-    max-height: 35vh;
-    border-right: none;
-    border-top: 1px solid var(--rule);
+@media (min-width: 701px) {
+  html, body {
+    height: 100vh;
+    overflow: hidden;
   }
+
+  body {
+    min-height: unset;
+    height: 100vh;
+  }
+}
+
+/* ── Fix 6: word-break in inspector ─────────────────────────────────── */
+
+.kv-list dd {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.edge-row {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* Chip pills for arrays (toolsets, network) */
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+}
+
+.chip {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--canvas);
+  border: 1px solid var(--rule);
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+/* ── Graph toolbar ───────────────────────────────────────────────────── */
+
+.graph-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 1rem;
+  border-bottom: 1px solid var(--rule);
+  background: var(--paper);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.graph-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.graph-toolbar input[type="checkbox"] {
+  accent-color: var(--crimson);
+  width: 13px;
+  height: 13px;
+}
+
+.graph-toolbar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--rule);
+  margin: 0 2px;
+}
+
+.btn-zoom {
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  width: 24px;
+  height: 24px;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--ink);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-zoom:hover { background: var(--canvas); }
+
+/* ── Summary panel (right rail, no selection) ───────────────────────── */
+
+.summary-panel {
+  padding: 0.75rem 1rem;
+  font-size: 12px;
+}
+
+.summary-banner {
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  margin-bottom: 0.75rem;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.summary-banner.danger {
+  background: var(--crimson-dim);
+  color: var(--crimson);
+}
+
+.summary-banner.safe {
+  background: var(--verdigris-tint);
+  color: var(--verdigris);
+}
+
+.summary-chain {
+  margin: 0 0 0.6rem;
+  padding: 0;
+  list-style: none;
+}
+
+.summary-chain li {
+  padding: 5px 0;
+  border-top: 1px solid var(--rule);
+  font-size: 11px;
+  font-family: var(--mono);
+  cursor: pointer;
+  color: var(--crimson);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.summary-chain li:first-child { border-top: none; }
+
+.summary-chain li:hover { text-decoration: underline; }
+
+.summary-section-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.03em;
+  margin: 0.8rem 0 0.3rem;
+}
+
+.summary-finops {
+  font-size: 11px;
+  color: var(--amber);
+}
+
+.summary-hint {
+  margin-top: 0.9rem;
+  font-size: 10px;
+  color: var(--muted);
+  border-top: 1px solid var(--rule);
+  padding-top: 0.6rem;
+}
+
+/* ── What-this-means box in inspector ───────────────────────────────── */
+
+.meaning-box {
+  background: var(--canvas);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  margin-bottom: 0.75rem;
+  font-size: 11px;
+  color: var(--ink);
+  line-height: 1.5;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* Copy button in patch drawer header */
+.patch-tabs-row {
+  display: flex;
+  align-items: center;
+}
+
+.btn-copy {
+  margin-left: auto;
+  margin-right: 0.75rem;
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  padding: 2px 10px;
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.btn-copy:hover { background: var(--canvas); color: var(--ink); }
+
+/* Close button in patch drawer */
+.patch-drawer-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  background: none;
+  border: none;
+  font-size: 16px;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  margin-right: 0.25rem;
+}
+
+.patch-drawer-close:hover { background: var(--canvas); color: var(--ink); }
+
+/* ── Patches button mirrored to header ───────────────────────────────── */
+/* ── SVG column header text ──────────────────────────────────────────── */
+.col-header {
+  font-family: var(--sans);
+  font-size: 10px;
+  fill: var(--muted);
+  text-anchor: middle;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* ── Rule sub-label ──────────────────────────────────────────────────── */
+.rule-sublabel {
+  font-family: var(--sans);
+  font-size: 8px;
+  fill: var(--muted);
+  text-anchor: middle;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* ── FinOps badge in graph ───────────────────────────────────────────── */
+.finops-badge {
+  font-family: var(--sans);
+  font-size: 7px;
+  fill: var(--paper);
+  text-anchor: middle;
+  pointer-events: none;
+  user-select: none;
+}
+
+#graph[data-mode="before"] .edge-CAN_ESCALATE { stroke-width: 2.5; }
+#graph[data-mode="before"] .edge-OIDC_TRUSTS { stroke-width: 2; }
+#graph[data-mode="before"] .edge-OBSERVED_USAGE {
+  stroke-width: 1.2;
+  stroke-dasharray: 1 4;
+  opacity: 0.62;
+}
+#graph[data-mode="after"] .edge-CUT_REMOVED {
+  stroke: color-mix(in srgb, var(--slate) 72%, var(--crimson));
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+  opacity: 0.22;
+}
+
+.node-Rule.resolved .node-shape {
+  fill: color-mix(in srgb, var(--paper) 90%, var(--slate));
+  stroke: var(--slate);
+  stroke-width: 1.25;
+}
+
+.node-Rule.resolved .rule-sublabel { fill: var(--verdigris); }
+.node-Rule.resolved:focus-visible .node-shape { stroke: var(--crimson); stroke-width: 3; }
+
+.node-Principal.finops-resolved .node-shape {
+  fill: var(--verdigris-tint);
+  stroke: var(--verdigris);
+  stroke-width: 2;
+}
+
+.finops-badge-resolved { font-size: 9px; }
+
+.finops-owner-label {
+  font-family: var(--sans);
+  font-size: 8px;
+  font-weight: 600;
+  fill: var(--verdigris);
+  text-anchor: start;
+  pointer-events: none;
+}
+
+.cut-diffs {
+  border-top: 1px solid var(--rule);
+  margin-top: 0.8rem;
+  padding-top: 0.2rem;
+}
+
+.cut-diff-group { margin: 0.55rem 0; }
+.cut-diff-target { margin: 0 0 0.25rem; font-size: 10px; font-weight: 600; color: var(--ink); }
+.cut-diff-row { display: flex; align-items: flex-start; gap: 7px; margin: 4px 0; }
+.cut-diff-label { flex: 0 0 58px; font-size: 10px; color: var(--muted); padding-top: 2px; }
+.cut-diff-row .chip-list { min-width: 0; }
+.chip-removed { color: var(--muted); background: var(--canvas); opacity: 0.82; }
+.chip-removed del { text-decoration-thickness: 1.5px; }
+.diff-state { margin-left: 4px; color: var(--muted); font-family: var(--sans); font-size: 9px; }
+.chip-added { border-color: var(--verdigris); color: var(--verdigris); background: var(--verdigris-tint); }
+.owner-diff { flex-wrap: wrap; }
+
+@media (min-width: 769px) {
   .workbench {
-    flex-direction: column;
-    min-height: 70vh;
-    overflow: visible;
+    display: flex;
+    flex-direction: row;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
   }
+
   .graph-panel {
-    min-height: 55vh;
-    border-right: none;
-    border-bottom: 1px solid var(--rule);
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--rule);
   }
-  .graph-scroll { min-height: 45vh; }
+
+  .inspector-rail {
+    flex: 0 0 clamp(320px, 34vw, 440px);
+    width: clamp(320px, 34vw, 440px);
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-top: none;
+  }
+
+  .inspector-body { flex: 1; min-height: 0; overflow-y: auto; }
+}
+
+@media (max-width: 768px) {
+  html, body { height: auto; min-height: 100%; overflow: auto; }
+  .site-header { height: auto; min-height: 44px; padding: 0.5rem 0.75rem; }
+  .workbench { flex-direction: column; min-height: 0; overflow: visible; }
+  .graph-panel { flex: none; height: 60vh; min-height: 420px; border-right: none; border-bottom: 1px solid var(--rule); }
+  .inspector-rail { flex: 0 0 auto; width: 100%; height: auto; min-height: 220px; max-height: none; border-right: none; border-top: 1px solid var(--rule); }
+  .inspector-body { max-height: 45vh; }
   .stat-strip { flex-wrap: wrap; }
-  .stat { flex: 1 0 33%; border-bottom: 1px solid var(--rule); }
+  .stat { flex: 1 0 33%; min-width: 100px; border-bottom: 1px solid var(--rule); }
   .layer-filters { gap: 3px; }
 }

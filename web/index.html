@@ -24,6 +24,11 @@
     <button class="layer-pill"        data-layer="ghaw"   aria-pressed="false">Workflows</button>
     <button class="layer-pill"        data-layer="finops" aria-pressed="false">FinOps</button>
   </div>
+
+  <button class="btn-patches" id="btn-patches"
+          aria-expanded="false" aria-controls="patch-drawer">
+    Patches &amp; PR
+  </button>
 </header>
 
 <!-- ── Stat strip ─────────────────────────────────────────────────────── -->
@@ -36,6 +41,19 @@
 
   <!-- Graph panel -->
   <div class="graph-panel">
+
+    <!-- Fix 1 + 2: graph toolbar -->
+    <div class="graph-toolbar" id="graph-toolbar">
+      <label id="toggle-all-rules-label">
+        <input type="checkbox" id="toggle-all-rules" aria-label="Show all rule nodes">
+        <span>Show all rules (<span id="rule-count">0</span>)</span>
+      </label>
+      <div class="graph-toolbar-sep"></div>
+      <button class="btn-zoom" id="btn-fit" title="Fit to view" aria-label="Fit graph to view">⊡</button>
+      <button class="btn-zoom" id="btn-zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+      <button class="btn-zoom" id="btn-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+    </div>
+
     <div class="graph-scroll" id="graph-scroll">
       <svg id="graph"
            xmlns="http://www.w3.org/2000/svg"
@@ -64,7 +82,7 @@
       </svg>
     </div>
 
-    <!-- Footer strip: legend + status -->
+    <!-- Footer strip: legend -->
     <div class="graph-footer">
       <div class="legend" id="legend" role="list" aria-label="Edge legend"></div>
     </div>
@@ -77,13 +95,7 @@
       <button class="inspector-close" id="inspector-close" aria-label="Close inspector" hidden>&#215;</button>
     </div>
     <div class="inspector-body" id="inspector-body">
-      <div class="inspector-empty">
-        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5"/>
-          <path d="M12 7v5l3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-        </svg>
-        <span>Select a node to inspect it</span>
-      </div>
+      <!-- Fix 4: summary view shown when no node is selected — populated by JS -->
     </div>
   </aside>
 
@@ -91,17 +103,16 @@
 
 <!-- ── Footer bar ─────────────────────────────────────────────────────── -->
 <footer class="site-footer">
-  <button class="btn-patches" id="btn-patches" aria-expanded="false" aria-controls="patch-drawer">
-    Patches &amp; PR
-  </button>
   <span class="status-text" id="status" role="status" aria-live="polite">Loading…</span>
 </footer>
 
-<!-- ── Patch drawer ───────────────────────────────────────────────────── -->
-<div class="patch-drawer" id="patch-drawer" hidden>
-  <div class="patch-tabs" role="tablist" aria-label="Patch report">
+<!-- ── Patch drawer (Fix 2: overlay, with close + copy) ───────────────── -->
+<div class="patch-drawer" id="patch-drawer" role="region" aria-label="Patches and pull request" hidden>
+  <div class="patch-tabs-row patch-tabs" role="tablist" aria-label="Patch report">
     <button id="tab-patches-button" class="patch-tab active" data-tab="patches" role="tab" aria-selected="true" tabindex="0" aria-controls="tab-patches">Patch diffs</button>
-    <button id="tab-pr-button" class="patch-tab" data-tab="pr" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-pr">PR Markdown</button>
+    <button id="tab-pr-button"      class="patch-tab"       data-tab="pr"      role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-pr">PR Markdown</button>
+    <button class="btn-copy"        id="btn-copy"           aria-label="Copy active tab content">Copy</button>
+    <button class="patch-drawer-close" id="patch-drawer-close" aria-label="Close patch drawer">&#215;</button>
   </div>
   <div class="patch-body">
     <div id="tab-patches" role="tabpanel" aria-labelledby="tab-patches-button"></div>
