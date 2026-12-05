@@ -4,6 +4,8 @@ LeastCut traces potential privilege escalation from a GitHub agentic workflow (`
 
 ## Install and quickstart
 
+See the [operator guide](GUIDE.md) for repo triage, telemetry-backed cuts, the explorer, and PR checks. After building the `leastcut` image, scan your current repo with `docker run --rm -v "$PWD:/work" leastcut scan /work`.
+
 From the repository root, use Python 3.11–3.13. The `web` extra installs the explorer and `dev` installs the test tools. [Package metadata](pyproject.toml)
 
 ```bash

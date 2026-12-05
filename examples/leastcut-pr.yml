@@ -1,0 +1,47 @@
+name: LeastCut PR review
+
+on:
+  pull_request:
+    paths:
+      - '**/*.tf'
+      - '.github/workflows/*.md'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  leastcut:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install LeastCut
+        id: install
+        run: python -m pip install 'leastcut @ git+https://github.com/Shivam007kumar/LeastCut.git@e76b008a6ffdd0d2db85c048e717d1be70534ba5'
+
+      - name: Scan for findings
+        run: leastcut scan . --fail-on-findings
+
+      - name: Generate strict cut review
+        id: cut
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          rm -f -- review.md
+          leastcut cut --strict . --pr-md review.md
+
+      - name: Show review in the job summary
+        if: ${{ !cancelled() && steps.cut.outcome != 'skipped' && hashFiles('review.md') != '' }}
+        run: cat review.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post PR review comment
+        if: ${{ !cancelled() && steps.cut.outcome != 'skipped' && hashFiles('review.md') != '' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr review "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --comment --body-file review.md
