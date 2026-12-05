@@ -207,29 +207,31 @@ def _statements_to_hcl_jsonencode(statements) -> str:
     )
 
 
-def _find_jsonencode_end(text: str, start: int) -> int | None:
-    """From the '(' at *start*, scan balanced parens to its matching ')'."""
+_HCL_DELIMITER_TOKENS = re.compile(
+    r'"(?:[^"\\]|\\.)*"|/\*.*?\*/|(?://|\#)[^\n]*|[(){}]', re.DOTALL,
+)
+
+
+def _find_hcl_delimiter_end(text: str, start: int) -> int | None:
+    """Find the matching delimiter outside strings and comments."""
+    opening = text[start]
+    closing = {"(": ")", "{": "}"}[opening]
     depth = 0
-    i = start
-    in_str = False
-    while i < len(text):
-        ch = text[i]
-        if in_str:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "(":
+    for token in _HCL_DELIMITER_TOKENS.finditer(text, start):
+        if token[0] == opening:
             depth += 1
-        elif ch == ")":
+        elif token[0] == closing:
             depth -= 1
             if depth == 0:
-                return i
-        i += 1
+                return token.start()
     return None
+
+
+def _tf_resource_header(text: str, resource_type: str, name: str) -> re.Match[str] | None:
+    return re.search(
+        rf'(?m)^[ \t]*resource\s+"{re.escape(resource_type)}"\s+"{re.escape(name)}"\s*\{{',
+        text,
+    )
 
 
 def _patch_tf_jsonencode_attribute(
@@ -242,14 +244,16 @@ def _patch_tf_jsonencode_attribute(
     """
     Replace a policy-valued jsonencode attribute in a named Terraform resource.
     """
-    # Locate the resource block header
-    header = f'resource "{resource_type}" "{resource_name}"'
-    header_idx = original_text.find(header)
-    if header_idx == -1:
+    header = _tf_resource_header(original_text, resource_type, resource_name)
+    if header is None:
+        return original_text
+    header_idx = header.end()
+    block_end = _find_hcl_delimiter_end(original_text, header_idx - 1)
+    if block_end is None:
         return original_text
 
     # Find the requested attribute within the resource block.
-    window = original_text[header_idx : header_idx + 8192]
+    window = original_text[header_idx:block_end]
     attr = re.escape(attribute)
     m = re.search(rf"(?<![A-Za-z_]){attr}\s*=\s*jsonencode\(", window)
     if m is None:
@@ -270,7 +274,7 @@ def _patch_tf_jsonencode_attribute(
         )
 
     open_paren_rel = m.end() - 1  # position of '('
-    close_rel = _find_jsonencode_end(window, open_paren_rel)
+    close_rel = _find_hcl_delimiter_end(window, open_paren_rel)
     if close_rel is None:
         return original_text
 
@@ -302,26 +306,20 @@ def _inject_owner_tag(
     FinOps owner email.
     """
     for rtype in ("aws_iam_role", "aws_iam_user"):
-        header = f'resource "{rtype}" "{principal_id}"'
-        idx = original_text.find(header)
-        if idx == -1:
+        header = _tf_resource_header(original_text, rtype, principal_id)
+        if header is None:
             continue
-        # Find the opening brace of the block
-        brace_rel = original_text.find("{", idx)
-        if brace_rel == -1:
+        brace_rel = header.end() - 1
+        close_abs = _find_hcl_delimiter_end(original_text, brace_rel)
+        if close_abs is None:
             continue
-        # Bound the window at this block's closing brace (a '}' at
-        # column 0) so we never leak into the next resource.
-        close_abs = original_text.find("\n}", brace_rel)
-        if close_abs == -1:
-            close_abs = min(brace_rel + 4096, len(original_text))
         window = original_text[brace_rel:close_abs]
         m = re.search(r"^[ \t]*tags[ \t]*=[ \t]*\{", window, re.MULTILINE)
         if m is not None:
             # Merge owner into the existing tags map
             tag_open_abs = brace_rel + m.start()
-            close_rel = window.find("}", m.end())
-            if close_rel == -1:
+            close_rel = _find_hcl_delimiter_end(window, m.end() - 1)
+            if close_rel is None:
                 continue
             existing_block = window[m.start() : close_rel]
             owner_match = re.search(
@@ -344,12 +342,9 @@ def _inject_owner_tag(
                 + new_block
                 + original_text[brace_rel + close_rel :]
             )
-        # No tags block: insert one right after the opening brace line
+        # Start a new attribute inside the block, including for an inline body.
         insert_at = brace_rel + 1
-        line_end = original_text.find("\n", brace_rel)
-        if line_end != -1:
-            insert_at = line_end + 1
-        tag_block = f"  tags = {{\n    owner = {_hcl_string(owner_email)}\n  }}\n"
+        tag_block = f"\n  tags = {{\n    owner = {_hcl_string(owner_email)}\n  }}\n"
         return original_text[:insert_at] + tag_block + original_text[insert_at:]
     return original_text
 
@@ -496,7 +491,7 @@ def _append_inline_deny_resource(
         "group": "aws_iam_group_policy",
     }.get(principal.kind)
     identity_type = f"aws_iam_{principal.kind}"
-    if resource_type is None or f'resource "{identity_type}" "{principal.name}"' not in text:
+    if resource_type is None or _tf_resource_header(text, identity_type, principal.name) is None:
         return text
     token = hashlib.sha1(principal.id.encode("utf-8")).hexdigest()[:10]
     label = f"leastcut_deny_{token}"

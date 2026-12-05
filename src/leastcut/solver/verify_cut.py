@@ -122,8 +122,23 @@ def verify_cut(
     principal_map = {principal.id: principal for principal in principals_after}
     workflow_map = {workflow.id: workflow for workflow in workflows_after}
     for usage in normalized_usages:
-        principal = principal_map.get(usage.principal_or_workflow_id)
+        usage_id = usage.principal_or_workflow_id
+        if usage_id in unresolved:
+            continue
+        principal = principal_map.get(usage_id)
+        workflow = workflow_map.get(usage_id)
+        if strict_usage_matching and (
+            (usage.iam_calls and principal is None)
+            or ((usage.tools_used or usage.domains_used) and workflow is None)
+        ):
+            message = f"Usage data does not match the target type: {usage_id}"
+            broken.append(message)
+            reasons.append(message)
         if principal is not None:
+            policies = principal.inline_policies + principal.attached_policies
+            if principal.permissions_boundary is not None:
+                policies = [*policies, principal.permissions_boundary]
+            unknown_policy = strict_usage_matching and any(policy.content_unknown for policy in policies)
             for action, resource in usage.iam_calls:
                 decision = evaluate_action(
                     principal,
@@ -137,10 +152,16 @@ def verify_cut(
                         f"Usage broken: principal={principal.id}, "
                         f"action={action}, resource={resource}"
                     )
-                    broken.append(message)
-                    reasons.append(message)
+                elif unknown_policy:
+                    message = (
+                        f"Usage cannot be verified with missing policy content: "
+                        f"principal={principal.id}, action={action}, resource={resource}"
+                    )
+                else:
+                    continue
+                broken.append(message)
+                reasons.append(message)
 
-        workflow = workflow_map.get(usage.principal_or_workflow_id)
         if workflow is not None:
             for tool in usage.tools_used:
                 allowed = tool in workflow.toolsets or workflow.bash_allowed is True or (

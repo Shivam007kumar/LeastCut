@@ -21,8 +21,10 @@ from typing import Any
 
 from leastcut.evaluator.iam_eval import check_escalation_rule
 from leastcut.evaluator.oidc_trust import (
+    OIDC_ACTION,
     _action_matches_statement,
     _github_oidc_principal_matches,
+    oidc_trust_denies,
 )
 from leastcut.evaluator.states import can_assume_role
 from leastcut.graph.actor import GraphActor
@@ -38,11 +40,6 @@ from leastcut.models import (
 # test fixtures (2026-12-03T00:00:00Z): conditions with DateGreaterThan
 # 2020-01-01 pass; DateLessThan 2020-01-01 fail.
 DEFAULT_NOW = "2026-12-03T00:00:00Z"
-
-# Roles must offer a trust policy that does not explicitly deny the
-# web-identity exchange for a workflow to receive an OIDC_TRUSTS edge.
-_OIDC_ACTION = "sts:AssumeRoleWithWebIdentity"
-
 
 def _chunks(items: list[Any], size: int):
     """Yield successive size-limited chunks from items."""
@@ -129,30 +126,37 @@ def _workflow_can_mint_oidc(
     return False
 
 
-def _role_accepts_oidc(role: IAMPrincipal) -> bool:
-    """Role has a GitHub OIDC Allow and no unconditional matching Deny."""
+def _role_accepts_oidc(role: IAMPrincipal, now_iso: str) -> bool:
+    """Role has a GitHub OIDC Allow and no blocking Deny."""
     trust = role.assume_role_policy
     if trust is None:
         return False
     has_github_allow = any(
         stmt.effect == "Allow"
-        and _action_matches_statement(stmt, _OIDC_ACTION)
+        and _action_matches_statement(stmt, OIDC_ACTION)
         and _github_oidc_principal_matches(stmt)
         for stmt in trust.statements
     )
-    if not has_github_allow:
-        return False
+    return has_github_allow and not oidc_trust_denies(role, now_iso)
 
-    # Without token claims, a conditional Deny may block only some tokens; it
-    # cannot rule out every possible GitHub claim set. An unconditional matching
-    # Deny, however, makes the trust transition impossible.
-    return not any(
-        stmt.effect == "Deny"
-        and not stmt.conditions
-        and _action_matches_statement(stmt, _OIDC_ACTION)
-        and _github_oidc_principal_matches(stmt)
-        for stmt in trust.statements
-    )
+
+def read_verification_sources(actor: GraphActor) -> tuple[list[IAMPrincipal], list[WorkflowSpec]]:
+    """Read the policy and workflow details needed to prove observed usage."""
+    principals = []
+    workflows = []
+    for label, model, records in (
+        ("Principal", IAMPrincipal, principals),
+        ("Workflow", WorkflowSpec, workflows),
+    ):
+        rows = actor.execute(f"MATCH (n:{label}) RETURN n.verification_ir_v1 AS source")
+        for row in rows:
+            source = row.get("source")
+            if source is None:
+                raise ValueError("Graph lacks verification details. Rebuild it from the source files.")
+            records.append(model.model_validate_json(source))
+    if not principals and not workflows:
+        raise ValueError("Graph has no policy or workflow data. Rebuild it from the source files.")
+    return principals, workflows
 
 
 def load_environment(
@@ -179,7 +183,10 @@ def load_environment(
 
     # --- Nodes -----------------------------------------------------------
     principal_rows = [
-        {"id": p.id, "props": {"id": p.id, "name": p.name, "kind": p.kind}}
+        {"id": p.id, "props": {
+            "id": p.id, "name": p.name, "kind": p.kind,
+            "verification_ir_v1": p.model_dump_json(),
+        }}
         for p in principals
     ]
     n_principals = _insert_nodes(actor, "Principal", principal_rows, batch_size)
@@ -191,7 +198,12 @@ def load_environment(
     n_rules = _insert_nodes(actor, "Rule", rule_rows, batch_size)
 
     workflow_rows = [
-        {"id": w.id, "props": {"id": w.id, "name": w.name}}
+        {"id": w.id, "props": {
+            "id": w.id, "name": w.name,
+            "verification_ir_v1": w.model_copy(
+                update={"id_token_write": _workflow_can_mint_oidc(w, lock_jobs)}
+            ).model_dump_json(),
+        }}
         for w in wfs
     ]
     n_workflows = _insert_nodes(actor, "Workflow", workflow_rows, batch_size)
@@ -240,7 +252,7 @@ def load_environment(
     )
 
     # --- OIDC_TRUSTS edges -----------------------------------------------
-    oidc_roles = [r for r in roles if _role_accepts_oidc(r)]
+    oidc_roles = [r for r in roles if _role_accepts_oidc(r, now)]
     oidc_rows: list[dict[str, Any]] = []
     for wf in wfs:
         if not _workflow_can_mint_oidc(wf, lock_jobs):

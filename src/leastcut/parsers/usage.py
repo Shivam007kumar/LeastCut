@@ -17,6 +17,11 @@ from leastcut.models import IAMPrincipal, ObservedUsage, WorkflowSpec
 _ASSUMED_ROLE_ARN_RE = re.compile(
     r"^arn:(?P<partition>[^:]+):sts::(?P<account>\d{12}):assumed-role/(?P<role>.+?)/[^/]+$"
 )
+_ACCOUNT_ARN_RE = re.compile(r"^arn:[^:]+:[^:]+:[^:]*:(\d{12}):")
+_TELEMETRY_KEYS = {
+    "principal_id", "iam_calls", "eventName", "workflow_id", "userIdentity",
+    "tools_used", "domains_used", "owner", "Records",
+}
 
 
 def normalize_assumed_role_arn(arn: str) -> str:
@@ -36,6 +41,11 @@ def _role_name_from_arn(arn: str) -> str:
     return normalized.rsplit(marker, 1)[-1].rsplit("/", 1)[-1] if marker in normalized else ""
 
 
+def _arn_account(arn: str) -> str:
+    match = _ACCOUNT_ARN_RE.match(arn)
+    return match[1] if match else ""
+
+
 def normalize_usage_targets(
     usages: list[ObservedUsage],
     principals: list[IAMPrincipal],
@@ -45,6 +55,10 @@ def normalize_usage_targets(
 ) -> tuple[list[ObservedUsage], list[str]]:
     """Resolve usage IDs to loaded principal/workflow IDs without guessing collisions."""
     aliases: dict[str, set[str]] = {}
+    principal_accounts = {
+        p.id: _arn_account(p.arn) or _arn_account(p.id) for p in principals
+    }
+    role_ids = {p.id for p in principals if p.kind == "role"}
     for principal in principals:
         candidates = {principal.id, principal.name, principal.arn}
         if principal.kind == "role":
@@ -61,11 +75,20 @@ def normalize_usage_targets(
     unresolved: list[str] = []
     for usage in usages:
         raw_id = usage.principal_or_workflow_id
-        candidate_aliases = {raw_id, normalize_assumed_role_arn(raw_id)}
+        canonical_arn = normalize_assumed_role_arn(raw_id)
+        matches = aliases.get(raw_id, set()) | aliases.get(canonical_arn, set())
+        account = _arn_account(raw_id)
+        if account:
+            matches = {
+                pid for pid in matches if principal_accounts.get(pid) in {"", account}
+            }
         role_name = _role_name_from_arn(raw_id)
-        if role_name:
-            candidate_aliases.add(role_name)
-        matches = set().union(*(aliases.get(alias, set()) for alias in candidate_aliases))
+        if not matches and role_name:
+            matches = {
+                pid for pid in aliases.get(role_name, set())
+                if pid in role_ids
+                and (not account or principal_accounts[pid] in {"", account})
+            }
         if len(matches) != 1:
             if usage.iam_calls or usage.tools_used or usage.domains_used or usage.owner:
                 unresolved.append(raw_id)
@@ -187,46 +210,33 @@ def _merge_usages(usages: list[ObservedUsage]) -> list[ObservedUsage]:
 
 def _record_to_usage(record: dict) -> list[ObservedUsage]:
     """Parse one CloudTrail, gh-aw audit, or FinOps record."""
-    if isinstance(record.get("Records"), list):
-        return [
-            usage
-            for item in record["Records"]
-            for usage in _cloudtrail_record_to_usages(item)
-        ]
-
     cloudtrail_usages = _cloudtrail_record_to_usages(record)
     if cloudtrail_usages:
         return cloudtrail_usages
 
-    workflow_id = record.get("workflow_id")
-    if workflow_id:
-        return [ObservedUsage(
-            principal_or_workflow_id=str(workflow_id),
-            tools_used=[str(record["tool_name"])] if record.get("tool_name") else [],
-            domains_used=[str(record["domain"])] if record.get("domain") else [],
-        )]
-
-    principal_id = record.get("principal_id")
-    action = record.get("action") or record.get("event")
-    owner = str(record.get("owner", "") or "")
-    if principal_id:
-        if action:
-            return [ObservedUsage(
-                principal_or_workflow_id=str(principal_id),
-                iam_calls=[(str(action), str(record.get("resource", "*")))],
-                owner=owner,
-            )]
-        if owner:
-            return [ObservedUsage(principal_or_workflow_id=str(principal_id), owner=owner)]
-        return []
-
     actor = record.get("actor") or record.get("user") or record.get("principal")
-    if action and actor:
-        return [ObservedUsage(
-            principal_or_workflow_id=str(actor),
-            iam_calls=[(str(action), str(record.get("resource", "*")))],
-        )]
-    return []
+    principal_id = record.get("principal_id") or record.get("workflow_id") or actor
+    action = record.get("action") or record.get("event")
+    if not principal_id:
+        return []
+    usage = ObservedUsage(
+        principal_or_workflow_id=str(principal_id),
+        iam_calls=record.get("iam_calls", []),
+        tools_used=record.get("tools_used", []),
+        domains_used=record.get("domains_used", []),
+        owner=str(record.get("owner") or ""),
+    )
+    if action and (record.get("principal_id") or not record.get("workflow_id")):
+        usage.iam_calls.append((str(action), str(record.get("resource", "*"))))
+    if record.get("tool_name"):
+        usage.tools_used.append(str(record["tool_name"]))
+    if record.get("domain"):
+        usage.domains_used.append(str(record["domain"]))
+    return [usage]
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is not valid JSON")
 
 
 class _JSONStream:
@@ -238,7 +248,7 @@ class _JSONStream:
         self.buffer = ""
         self.position = 0
         self.eof = False
-        self.decoder = json.JSONDecoder()
+        self.decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
 
     def _fill(self) -> bool:
         if self.eof:
@@ -253,17 +263,17 @@ class _JSONStream:
         self.buffer += chunk
         return True
 
-    def _ensure(self, offset: int = 0) -> bool:
-        while len(self.buffer) <= self.position + offset and not self.eof:
+    def _ensure(self) -> bool:
+        while len(self.buffer) <= self.position and not self.eof:
             self._fill()
-        return len(self.buffer) > self.position + offset
+        return len(self.buffer) > self.position
 
-    def skip_space(self) -> None:
-        while True:
-            while self._ensure() and self.buffer[self.position].isspace():
-                self.position += 1
-            if self._ensure():
-                return
+    def skip_space(self) -> bool:
+        saw_newline = False
+        while self._ensure() and self.buffer[self.position] in " \t\r\n":
+            saw_newline |= self.buffer[self.position] in "\r\n"
+            self.position += 1
+        return saw_newline
 
     def peek(self) -> str:
         self.skip_space()
@@ -280,41 +290,16 @@ class _JSONStream:
         while True:
             try:
                 value, end = self.decoder.raw_decode(self.buffer, self.position)
+                # A number at the buffer boundary may continue in the next chunk.
+                if type(value) in (int, float):
+                    at_value_boundary = end < len(self.buffer) and self.buffer[end] in ",]} \t\r\n"
+                    if not at_value_boundary and self._fill():
+                        continue
                 self.position = end
                 return value
             except json.JSONDecodeError:
                 if not self._fill():
                     raise
-
-    def skip_value(self) -> None:
-        """Skip a JSON value without materializing a large nested value."""
-        self.skip_space()
-        if self.peek() not in ("{", "["):
-            self.value()
-            return
-        depth = 0
-        quoted = False
-        escaped = False
-        while self._ensure():
-            char = self.buffer[self.position]
-            self.position += 1
-            if quoted:
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    quoted = False
-                continue
-            if char == '"':
-                quoted = True
-            elif char in "[{":
-                depth += 1
-            elif char in "]}":
-                depth -= 1
-                if depth == 0:
-                    return
-        raise ValueError("Unexpected end of JSON while skipping a value")
 
     def array_items(self):
         self.take("[")
@@ -332,37 +317,39 @@ class _JSONStream:
             yield self.value()
 
 
-def _iter_json_document(stream: TextIO):
-    """Stream root-array items or a CloudTrail object's Records array."""
+def _iter_json_document(stream: TextIO, *, allow_multiple: bool = False):
+    """Stream records while validating the entire JSON document."""
     reader = _JSONStream(stream)
-    token = reader.peek()
-    if token == "[":
+    if reader.peek() == "[":
         yield from reader.array_items()
-        return
-    if token != "{":
-        value = reader.value()
-        if isinstance(value, list):
-            yield from value
-        elif isinstance(value, dict):
-            yield value
-        return
-
-    reader.take("{")
-    first = True
-    while reader.peek() != "}":
-        if not reader.peek():
-            raise ValueError("Unexpected end of JSON object")
-        if not first:
-            reader.take(",")
-        first = False
-        key = reader.value()
-        reader.take(":")
-        if key == "Records" and reader.peek() == "[":
-            yield from reader.array_items()
-            return
-        reader.skip_value()
-    # A small standalone CloudTrail event object has no Records array.
-    # The caller reopens it with json.load after this streaming pass yields none.
+    else:
+        while True:
+            reader.take("{")
+            record = {}
+            streamed_records = False
+            first = True
+            while reader.peek() != "}":
+                if not first:
+                    reader.take(",")
+                first = False
+                key = reader.value()
+                if not isinstance(key, str):
+                    raise ValueError("Expected a JSON object key")  # noqa: TRY004
+                reader.take(":")
+                if key == "Records":
+                    if streamed_records:
+                        raise ValueError("Duplicate CloudTrail Records key")
+                    yield from reader.array_items()
+                    streamed_records = True
+                else:
+                    record[key] = reader.value()
+            reader.take("}")
+            if not streamed_records:
+                yield record
+            if not allow_multiple or not reader.skip_space() or reader.peek() != "{":
+                break
+    if reader.peek():
+        raise ValueError("Unexpected data after the JSON document")
 
 
 def _open_text(path: Path) -> TextIO:
@@ -410,100 +397,55 @@ def parse_cloudtrail_records(data: dict | list) -> list[ObservedUsage]:
     return _merge_usages(raw_usages)
 
 
-def parse_usage_jsonl(path: Path, *, strict: bool = True) -> list[ObservedUsage]:
-    """
-    Parse a JSONL file (one JSON object per line) into ObservedUsage records.
+def _validated_record(record: Any) -> list[ObservedUsage]:
+    if not isinstance(record, dict):
+        raise ValueError("Expected a JSON object")  # noqa: TRY004
+    if "Records" in record:
+        if not isinstance(record["Records"], list):
+            raise ValueError("Expected a CloudTrail Records array")
+        return [usage for item in record["Records"] for usage in _validated_record(item)]
+    if not (_TELEMETRY_KEYS & record.keys()) and not (
+        (record.get("actor") or record.get("user") or record.get("principal"))
+        and (record.get("action") or record.get("event"))
+    ):
+        raise ValueError("Unrecognized telemetry object")
+    return _record_to_usage(record)
 
-    Each line may be:
-    - A CloudTrail-style record (eventSource, eventName, userIdentity)
-    - A gh-aw audit log line (action, actor, etc.)
-    """
+
+def parse_usage_jsonl(path: Path, *, strict: bool = True) -> list[ObservedUsage]:
+    """Read JSONL, CloudTrail JSON, or a stream from a FIFO or file descriptor."""
     path_obj = Path(path)
-    if not path_obj.exists():
-        raise FileNotFoundError(path_obj)
-    json_lines = path_obj.name.lower().endswith((".jsonl", ".ndjson", ".jsonl.gz", ".ndjson.gz"))
+    suffix = path_obj.name.lower().removesuffix(".gz")
+    json_lines = suffix.endswith((".jsonl", ".ndjson"))
     merged: dict[str, ObservedUsage] = {}
 
-    if json_lines:
-        with _open_text(path_obj) as stream:
+    with _open_text(path_obj) as stream:
+        if json_lines:
             for line_number, line in enumerate(stream, start=1):
                 if not line.strip():
                     continue
                 try:
-                    record = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    if strict:
-                        raise ValueError(
-                            f"Malformed JSON in {path_obj} at line {line_number}: {exc.msg}"
-                        ) from exc
-                    continue
-                if not isinstance(record, dict):
-                    if strict:
-                        raise ValueError(
-                            f"Expected a JSON object in {path_obj} at line {line_number}"
-                        )
-                    continue
-                for usage in _record_to_usage(record):
-                    _merge_into(merged, usage)
-        return list(merged.values())
-
-    # CloudTrail's JSON export stores all events in Records[]. Decode one
-    # event at a time from plain or gzip-compressed JSON.
-    try:
-        with _open_text(path_obj) as stream:
-            saw_records = False
-            for record in _iter_json_document(stream):
-                saw_records = True
-                if isinstance(record, dict):
-                    for usage in _record_to_usage(record):
+                    record = json.loads(line, parse_constant=_reject_json_constant)
+                    for usage in _validated_record(record):
                         _merge_into(merged, usage)
-        if saw_records:
-            return list(merged.values())
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
-        if strict:
-            raise ValueError(f"Malformed JSON in {path_obj}: {exc}") from exc
-
-    # A standalone event document, or a JSONL file with a nonstandard suffix.
-    # Only this fallback materializes a JSON object rather than a Records array.
-    try:
-        with _open_text(path_obj) as stream:
-            data = json.load(stream)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        if strict:
-            # Accept JSONL content even when the file has a nonstandard suffix,
-            # but report the first malformed line precisely.
-            line_usages: list[ObservedUsage] = []
-            with _open_text(path_obj) as stream:
-                for line_number, line in enumerate(stream, start=1):
-                    if not line.strip():
-                        continue
+                except ValueError as exc:
+                    if strict:
+                        raise ValueError(f"Invalid telemetry in {path_obj} at line {line_number}: {exc}") from exc
+        else:
+            # Process substitution and named pipes commonly have no extension.
+            # Read them once, accepting either a JSON export or a stream of objects.
+            try:
+                for record in _iter_json_document(stream, allow_multiple=not suffix.endswith(".json")):
                     try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError as line_exc:
-                        raise ValueError(
-                            f"Malformed JSON in {path_obj} at line {line_number}: {line_exc.msg}"
-                        ) from line_exc
-                    if isinstance(record, dict):
-                        line_usages.extend(_record_to_usage(record))
-            if line_usages:
-                return _merge_usages(line_usages)
-            raise ValueError(f"Malformed JSON in {path_obj}: {exc}") from exc
-        with _open_text(path_obj) as stream:
-            for line in stream:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(record, dict):
-                    for usage in _record_to_usage(record):
-                        _merge_into(merged, usage)
-        return list(merged.values())
-
-    records = data.get("Records", []) if isinstance(data, dict) else data
-    for record in records if isinstance(records, list) else [data]:
-        if isinstance(record, dict):
-            for usage in _record_to_usage(record):
-                _merge_into(merged, usage)
+                        for usage in _validated_record(record):
+                            _merge_into(merged, usage)
+                    except ValueError:
+                        if strict:
+                            raise
+            except ValueError as exc:
+                if strict:
+                    raise ValueError(f"Invalid telemetry JSON in {path_obj}: {exc}") from exc
+                return []
     return list(merged.values())
 
 

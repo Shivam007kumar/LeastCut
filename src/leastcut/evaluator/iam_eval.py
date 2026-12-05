@@ -23,10 +23,11 @@ considered non-exploitable for self-mutation escalation rules.
 
 from __future__ import annotations
 
-import fnmatch
 import ipaddress
+import re
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from typing import Any
 
 from leastcut.models import (
@@ -50,17 +51,41 @@ _AWS_MANAGED_PREFIX = "arn:aws:iam::aws:policy/"
 # ---------------------------------------------------------------------------
 
 
-def _glob_match(pattern: str, value: str) -> bool:
-    """Case-insensitive glob match using only * and ? (no regexps)."""
-    return fnmatch.fnmatchcase(value.lower(), pattern.lower())
+@lru_cache(maxsize=4096)
+def _aws_glob_regex(pattern: str) -> re.Pattern[str]:
+    parts = [re.escape(part).replace(r"\?", ".") for part in re.split(r"\*+", pattern)]
+    if len(parts) == 1:
+        return re.compile(parts[0], re.DOTALL)
+    # Take the earliest match for interior fragments so repeated stars cannot
+    # cause exponential regex backtracking.
+    middle = "".join(f"(?>.*?{part})" for part in parts[1:-1])
+    return re.compile(f"{parts[0]}{middle}.*{parts[-1]}", re.DOTALL)
+
+
+def _aws_glob_match(pattern: str, value: str, *, case_sensitive: bool) -> bool:
+    """Match IAM's two wildcards, treating all other characters literally."""
+    if not case_sensitive:
+        pattern, value = pattern.lower(), value.lower()
+    if "*" not in pattern and "?" not in pattern:
+        return pattern == value
+    return _aws_glob_regex(pattern).fullmatch(value) is not None
 
 
 def _action_matches(pattern: str, action: str) -> bool:
-    return _glob_match(pattern, action)
+    return _aws_glob_match(pattern, action, case_sensitive=False)
 
 
 def _resource_matches(pattern: str, resource: str) -> bool:
-    return _glob_match(pattern, resource)
+    return _aws_glob_match(pattern, resource, case_sensitive=True)
+
+
+def _arn_condition_matches(pattern: str, value: str) -> bool:
+    pattern_parts = pattern.split(":", 5)
+    value_parts = value.split(":", 5)
+    return len(pattern_parts) == len(value_parts) == 6 and all(
+        _aws_glob_match(p, v, case_sensitive=True)
+        for p, v in zip(pattern_parts, value_parts, strict=True)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -107,20 +132,20 @@ def _eval_condition_block(
     def compare(operator: str, actual: Any, expected: list[Any], key: str) -> bool:
         actual_text = str(actual)
         expected_text = [str(value) for value in expected]
-        if operator in {"stringequals", "arnequals"}:
+        if operator == "stringequals":
             return actual_text in expected_text
         if operator in {"stringequalsignorecase"}:
             return actual_text.casefold() in {value.casefold() for value in expected_text}
-        if operator in {"stringlike", "arnlike"}:
-            return any(fnmatch.fnmatchcase(actual_text, value) for value in expected_text)
-        if operator in {"stringnotequals", "arnnotequals"}:
+        if operator in {"stringlike", "stringnotlike"}:
+            matched = any(_aws_glob_match(value, actual_text, case_sensitive=True) for value in expected_text)
+            return matched if operator == "stringlike" else not matched
+        if operator in {"arnequals", "arnlike", "arnnotequals", "arnnotlike"}:
+            matched = any(_arn_condition_matches(value, actual_text) for value in expected_text)
+            return matched if operator in {"arnequals", "arnlike"} else not matched
+        if operator == "stringnotequals":
             return actual_text not in expected_text
         if operator == "stringnotequalsignorecase":
             return actual_text.casefold() not in {value.casefold() for value in expected_text}
-        if operator == "stringnotlike":
-            return not any(fnmatch.fnmatchcase(actual_text, value) for value in expected_text)
-        if operator == "arnnotlike":
-            return not any(fnmatch.fnmatchcase(actual_text, value) for value in expected_text)
         if operator == "bool":
             actual_bool = actual if isinstance(actual, bool) else actual_text.casefold() == "true"
             expected_bools = {
@@ -209,21 +234,19 @@ def _eval_condition_block(
             expected_list = values(expected_raw)
             present = cond_key in context
             actual_values = values(context[cond_key]) if present else []
+            empty_set = not actual_values or actual_values == [""]
             if base_operator == "null":
-                actual_is_null = not present or not actual_values or actual_values == [""]
                 expected_null = any(str(value).casefold() == "true" for value in expected_list)
-                matched = actual_is_null == expected_null
+                matched = empty_set == expected_null
+            elif set_mode and empty_set:
+                matched = set_mode == "all"
             elif not present and if_exists:
                 matched = True
             elif not present and base_operator in {"dategreaterthan", "dategreaterthanequals", "datelessthan", "datelessthanequals"} and now_iso:
                 actual_values = [now_iso]
                 matched = compare(base_operator, now_iso, expected_list, cond_key)
-            elif not present:
-                # ForAllValues is vacuously true for a missing/empty set; the
-                # AWS docs recommend a Null check when presence is required.
-                matched = set_mode == "all"
             elif not actual_values:
-                matched = set_mode == "all"
+                matched = False
             else:
                 per_value = [compare(base_operator, actual, expected_list, cond_key) for actual in actual_values]
                 if set_mode == "any":
@@ -278,6 +301,8 @@ def _statement_denies(
     resource: str,
     context: dict[str, Any],
     now_iso: str | None,
+    *,
+    default_resource_wildcard: bool = False,
 ) -> bool:
     """True when this Deny statement covers (action, resource) with conditions met."""
     if stmt.effect != "Deny":
@@ -291,9 +316,10 @@ def _statement_denies(
     if stmt.not_resources:
         if any(_resource_matches(nr, resource) for nr in stmt.not_resources):
             return False
-    else:
-        if not any(_resource_matches(r, resource) for r in stmt.resources):
-            return False
+    elif (stmt.resources or not default_resource_wildcard) and not any(
+        _resource_matches(r, resource) for r in stmt.resources
+    ):
+        return False
     return not (stmt.conditions and not _eval_condition_block(stmt.conditions, context, now_iso, effect="Deny"))
 
 
@@ -324,13 +350,13 @@ def _resource_is_aws_managed(resource: str) -> bool:
     # We check that the pattern cannot match a 12-digit account ARN by
     # attempting to match a customer ARN against the pattern.
     sample_customer = "arn:aws:iam::123456789012:policy/anything"
-    if fnmatch.fnmatchcase(sample_customer.lower(), resource.lower()):
+    if _resource_matches(resource, sample_customer):
         # Pattern can match a customer-managed ARN → not exclusively AWS-managed
         return False
     # Pattern cannot match the sample customer ARN.
     # Also verify it *can* match an AWS-managed ARN to avoid false-negatives.
     sample_aws = f"{_AWS_MANAGED_PREFIX}test"
-    return fnmatch.fnmatchcase(sample_aws.lower(), resource.lower())
+    return _resource_matches(resource, sample_aws)
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +374,7 @@ def evaluate_action(
     Evaluate whether *principal* may perform *request.action* on *request.resource*.
 
     Follows AWS evaluation logic:
-      1. Explicit Deny in any identity policy → deny (explicit_deny=True)
+      1. Explicit Deny in an identity policy or boundary → deny (explicit_deny=True)
       2. Permissions boundary blocks → deny (boundary_blocked=True)
       3. Allow in any identity policy → allow
       4. Implicit deny
@@ -361,9 +387,11 @@ def evaluate_action(
         principal.inline_policies
     )
 
-    # Step 1: explicit Deny scan
+    # Step 1: explicit Deny scan, including the permissions boundary.
+    boundary = principal.permissions_boundary
+    deny_policies = [*all_policies, boundary] if boundary is not None else all_policies
     deny_sids: list[str] = []
-    for policy in all_policies:
+    for policy in deny_policies:
         for stmt in policy.statements:
             if _statement_denies(stmt, action, resource, ctx, now_iso):
                 deny_sids.append(stmt.sid or "(unnamed)")
@@ -376,7 +404,6 @@ def evaluate_action(
         )
 
     # Step 2: permissions boundary
-    boundary = principal.permissions_boundary
     if boundary is not None and not boundary.content_unknown:
         boundary_allows = any(
             _statement_allows(stmt, action, resource, ctx, now_iso)

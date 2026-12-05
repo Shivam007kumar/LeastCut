@@ -32,7 +32,7 @@ from rich.table import Table
 from leastcut.evaluator.iam_eval import find_principal_escalations
 from leastcut.evaluator.oidc_trust import evaluate_oidc_trust
 from leastcut.graph.actor import GraphActor
-from leastcut.graph.loader import load_environment
+from leastcut.graph.loader import load_environment, read_verification_sources
 from leastcut.graph.queries import (
     query_escalation_paths,
     query_node_counts,
@@ -827,23 +827,34 @@ def verify(
     else:
         target = Path(target)
 
+    graph_paths = []
     if target is not None and target.suffix == ".rl":
-        with GraphActor(str(target)) as actor:
-            paths = query_escalation_paths(actor)
-            counts = query_node_counts(actor)
-        ok = len(paths) == 0
-        t = Table(title="Graph Verification")
-        t.add_column("Check")
-        t.add_column("Result")
-        t.add_row("Escalation paths", str(len(paths)) + (" ✅" if ok else " ❌"))
-        t.add_row("Principals", str(counts.get("Principal", 0)))
-        out.print(t)
-        if not ok:
-            raise typer.Exit(code=1)
-        out.print("[green]Verified: 0 escalation paths.[/green]")
-        return
-
-    if plan_json is None:
+        if not target.is_file():
+            err.print(f"[red]Graph file not found: {target}[/red]")
+            raise typer.Exit(code=2)
+        if usage is None:
+            with GraphActor(str(target)) as actor:
+                paths = query_escalation_paths(actor)
+                counts = query_node_counts(actor)
+            ok = len(paths) == 0
+            t = Table(title="Graph Verification")
+            t.add_column("Check")
+            t.add_column("Result")
+            t.add_row("Escalation paths", str(len(paths)) + (" ✅" if ok else " ❌"))
+            t.add_row("Principals", str(counts.get("Principal", 0)))
+            out.print(t)
+            if not ok:
+                raise typer.Exit(code=1)
+            out.print("[green]Verified: 0 escalation paths.[/green]")
+            return
+        try:
+            with GraphActor(str(target)) as actor:
+                principals, workflows = read_verification_sources(actor)
+                graph_paths = query_escalation_paths(actor)
+        except ValueError as exc:
+            err.print(f"[red]Cannot verify observed usage: {exc}[/red]")
+            raise typer.Exit(code=2) from exc
+    elif plan_json is None:
         principals = []
         workflows = []
         if target is not None and target.is_dir():
@@ -872,7 +883,7 @@ def verify(
         raise typer.Exit(code=2)
 
     try:
-        usages, _ = normalize_usage_targets(usages, principals, workflows, strict=True)
+        normalize_usage_targets(usages, principals, workflows, strict=True)
     except ValueError as exc:
         err.print(f"[red]Strict usage matching failed: {exc}[/red]")
         raise typer.Exit(code=2) from exc
@@ -885,6 +896,16 @@ def verify(
         original_workflows=workflows,
         strict_usage_matching=True,
     )
+    known_paths = {
+        (tuple(path.path_nodes), rule)
+        for path in report.remaining_attack_paths
+        for rule in path.rule_ids
+    }
+    for path in graph_paths:
+        if any((tuple(path.path_nodes), rule) not in known_paths for rule in path.rule_ids):
+            report.remaining_attack_paths.append(path)
+            report.reasons.append(f"Persisted escalation path: source={path.source}, rules={path.rule_ids}")
+            report.verified = False
     finops_missing = [
         reason for reason in report.reasons if reason.startswith("FinOps:")
     ]

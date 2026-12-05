@@ -14,12 +14,17 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from leastcut.evaluator.iam_eval import _eval_condition_block
+from leastcut.evaluator.iam_eval import (
+    _action_matches,
+    _eval_condition_block,
+    _statement_denies,
+)
 from leastcut.models import IAMPrincipal, OIDCRiskFinding, PolicyDocument
 
 # The GitHub OIDC issuer token for GitHub Actions
 GITHUB_ISSUER = "token.actions.githubusercontent.com"
 STS_AUD = "sts.amazonaws.com"
+OIDC_ACTION = "sts:AssumeRoleWithWebIdentity"
 
 _AUD_KEY = f"{GITHUB_ISSUER}:aud"
 _SUB_KEY = f"{GITHUB_ISSUER}:sub"
@@ -28,13 +33,6 @@ _SUB_KEY = f"{GITHUB_ISSUER}:sub"
 # ---------------------------------------------------------------------------
 # Internal helpers — shared with oracle for consistency
 # ---------------------------------------------------------------------------
-
-
-def _glob_match(pattern: str, value: str) -> bool:
-    """Case-insensitive IAM glob match (only * and ?)."""
-    import fnmatch
-
-    return fnmatch.fnmatchcase(value.lower(), pattern.lower())
 
 
 def _is_github_oidc_statement(stmt_conditions: dict[str, dict[str, Any]]) -> bool:
@@ -51,8 +49,8 @@ def _is_github_oidc_statement(stmt_conditions: dict[str, dict[str, Any]]) -> boo
 def _action_matches_statement(stmt: Any, action: str) -> bool:
     """Match an IAM action against Action or NotAction in a statement."""
     if stmt.not_actions:
-        return not any(_glob_match(pattern, action) for pattern in stmt.not_actions)
-    return any(_glob_match(pattern, action) for pattern in stmt.actions)
+        return not any(_action_matches(pattern, action) for pattern in stmt.not_actions)
+    return any(_action_matches(pattern, action) for pattern in stmt.actions)
 
 
 def _github_oidc_principal_matches(stmt: Any) -> bool:
@@ -86,6 +84,22 @@ def _strict_github_federated(stmt: Any) -> bool:
         or principal == GITHUB_ISSUER
         or principal.endswith(f"/{GITHUB_ISSUER}")
         for principal in federated
+    )
+
+
+def oidc_trust_denies(role: IAMPrincipal, now_iso: str | None = None) -> bool:
+    """Check for a blocking GitHub OIDC Deny with no specific token claims."""
+    trust = role.assume_role_policy
+    return trust is not None and any(
+        (
+            not stmt.principals
+            or "*" in stmt.principals.get("AWS", [])
+            or _strict_github_federated(stmt)
+        )
+        and _statement_denies(
+            stmt, OIDC_ACTION, role.arn or "*", {}, now_iso, default_resource_wildcard=True
+        )
+        for stmt in trust.statements
     )
 
 
@@ -173,7 +187,7 @@ def evaluate_oidc_trust(role: IAMPrincipal) -> OIDCRiskFinding | None:
         for stmt in trust.statements
         if (
             stmt.effect == "Allow"
-            and _action_matches_statement(stmt, "sts:AssumeRoleWithWebIdentity")
+            and _action_matches_statement(stmt, OIDC_ACTION)
             and _github_oidc_principal_matches(stmt)
             and _is_github_oidc_statement(stmt.conditions)
         )
@@ -278,7 +292,7 @@ def matches_oidc_claim(
 
     Only Allow statements that reference the GitHub OIDC issuer are considered.
     """
-    action = "sts:AssumeRoleWithWebIdentity"
+    action = OIDC_ACTION
     for stmt in trust_policy.statements:
         if (
             stmt.effect == "Deny"

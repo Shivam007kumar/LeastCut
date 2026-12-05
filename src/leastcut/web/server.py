@@ -201,8 +201,7 @@ class _GraphState:
         return edges
 
     def _oidc_edges(self, workflows, principals) -> list[dict]:
-        from leastcut.evaluator.iam_eval import _statement_denies
-        from leastcut.evaluator.oidc_trust import evaluate_oidc_trust
+        from leastcut.evaluator.oidc_trust import evaluate_oidc_trust, oidc_trust_denies
 
         edges = []
         for wf in workflows:
@@ -213,13 +212,7 @@ class _GraphState:
                     continue
                 if evaluate_oidc_trust(role) is None:
                     continue
-                has_deny = any(
-                    _statement_denies(
-                        stmt, "sts:AssumeRoleWithWebIdentity", "*", {}, DEFAULT_NOW
-                    )
-                    for stmt in role.assume_role_policy.statements
-                )
-                if not has_deny:
+                if not oidc_trust_denies(role, DEFAULT_NOW):
                     edges.append({
                         "source": wf.id, "target": role.id,
                         "edge_type": "OIDC_TRUSTS",

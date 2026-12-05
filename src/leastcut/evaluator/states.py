@@ -124,6 +124,7 @@ def can_assume_role(
         principal_id=caller.id,
         action="sts:AssumeRole",
         resource=target_arn,
+        context={"aws:PrincipalArn": caller.arn},
     )
     caller_decision = evaluate_action(caller, caller_req, now_iso=now_iso)
     if not caller_decision.allowed:

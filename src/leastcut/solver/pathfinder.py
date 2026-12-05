@@ -9,8 +9,8 @@ Enumerates all active AttackPaths across:
 
 from __future__ import annotations
 
-from leastcut.evaluator.iam_eval import _statement_denies, check_escalation_rule
-from leastcut.evaluator.oidc_trust import evaluate_oidc_trust
+from leastcut.evaluator.iam_eval import check_escalation_rule
+from leastcut.evaluator.oidc_trust import evaluate_oidc_trust, oidc_trust_denies
 from leastcut.evaluator.states import can_assume_role
 from leastcut.models import (
     AttackPath,
@@ -103,11 +103,7 @@ def find_attack_paths(
             if oidc_finding is None:
                 continue
             # Check there's no explicit deny on the OIDC action in the trust policy
-            has_deny = any(
-                _statement_denies(stmt, "sts:AssumeRoleWithWebIdentity", "*", {}, now_iso)
-                for stmt in role.assume_role_policy.statements
-            )
-            if has_deny:
+            if oidc_trust_denies(role, now_iso):
                 continue
             # This workflow can assume this role
             role_path = [wf.id, role.id]

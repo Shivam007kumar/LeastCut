@@ -7,7 +7,6 @@ No imports from leastcut.evaluator, leastcut.graph, or leastcut.solver.
 
 from __future__ import annotations
 
-import fnmatch
 import ipaddress
 import re
 from datetime import UTC, datetime
@@ -38,17 +37,25 @@ _AWS_MANAGED_PREFIX = "arn:aws:iam::aws:policy/"
 # ---------------------------------------------------------------------------
 
 def _glob_match(pattern: str, value: str) -> bool:
-    """Case-insensitive glob match using only * and ? (no regexps)."""
-    return fnmatch.fnmatchcase(value.lower(), pattern.lower())
+    """Match only IAM wildcards and literal characters."""
+    regex = re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".")
+    return re.fullmatch(regex, value, re.DOTALL) is not None
+
+
+def _arn_matches(pattern: str, arn: str) -> bool:
+    expected, actual = pattern.split(":", 5), arn.split(":", 5)
+    return len(expected) == len(actual) == 6 and all(
+        _glob_match(part, value) for part, value in zip(expected, actual, strict=True)
+    )
 
 
 def _action_matches(pattern: str, action: str) -> bool:
     """True if action matches the IAM action pattern (glob, case-insensitive)."""
-    return _glob_match(pattern, action)
+    return _glob_match(pattern.lower(), action.lower())
 
 
 def _resource_matches(pattern: str, resource: str) -> bool:
-    """True if resource matches the IAM resource pattern (glob, case-insensitive)."""
+    """True if the resource matches the case-sensitive IAM pattern."""
     return _glob_match(pattern, resource)
 
 
@@ -84,18 +91,22 @@ def _eval_condition_block(
     def compare(op, actual, expected):
         actual_s = str(actual)
         expected_s = [str(value) for value in expected]
-        if op in {"stringequals", "arnequals"}:
+        if op == "stringequals":
             return actual_s in expected_s
         if op == "stringequalsignorecase":
             return actual_s.casefold() in {value.casefold() for value in expected_s}
-        if op in {"stringlike", "arnlike"}:
-            return any(fnmatch.fnmatchcase(actual_s, value) for value in expected_s)
-        if op in {"stringnotequals", "arnnotequals"}:
+        if op == "stringlike":
+            return any(_glob_match(value, actual_s) for value in expected_s)
+        if op in {"arnequals", "arnlike"}:
+            return any(_arn_matches(value, actual_s) for value in expected_s)
+        if op in {"arnnotequals", "arnnotlike"}:
+            return all(not _arn_matches(value, actual_s) for value in expected_s)
+        if op == "stringnotequals":
             return actual_s not in expected_s
         if op == "stringnotequalsignorecase":
             return actual_s.casefold() not in {value.casefold() for value in expected_s}
-        if op in {"stringnotlike", "arnnotlike"}:
-            return not any(fnmatch.fnmatchcase(actual_s, value) for value in expected_s)
+        if op == "stringnotlike":
+            return not any(_glob_match(value, actual_s) for value in expected_s)
         if op == "bool":
             actual_b = actual if isinstance(actual, bool) else actual_s.casefold() == "true"
             return actual_b in {
@@ -172,6 +183,8 @@ def _eval_condition_block(
             if op == "null":
                 absent = not present or not actuals or actuals == [""]
                 matched = absent == any(str(value).casefold() == "true" for value in expected)
+            elif set_mode and (not actuals or actuals == [""]):
+                matched = set_mode == "all"
             elif not present and if_exists:
                 matched = True
             elif not present and op in {"dategreaterthan", "dategreaterthanequals", "datelessthan", "datelessthanequals"} and now_iso:
@@ -228,6 +241,8 @@ def _statement_denies(
     resource: str,
     context: dict[str, str | list[str]],
     now_iso: str | None,
+    *,
+    default_resource_wildcard: bool = False,
 ) -> bool:
     """True when this Deny statement covers (action, resource) with conditions met."""
     if stmt.effect != "Deny":
@@ -241,9 +256,10 @@ def _statement_denies(
     if stmt.not_resources:
         if any(_resource_matches(nr, resource) for nr in stmt.not_resources):
             return False
-    else:
-        if not any(_resource_matches(r, resource) for r in stmt.resources):
-            return False
+    elif (stmt.resources or not default_resource_wildcard) and not any(
+        _resource_matches(r, resource) for r in stmt.resources
+    ):
+        return False
     if stmt.conditions and not _eval_condition_block(stmt.conditions, context, now_iso, effect="Deny"):  # noqa: SIM103
         return False
     return True
@@ -256,6 +272,8 @@ def _trust_principal_matches(stmt: PolicyStatement, caller_arn: str) -> bool:
     caller_parts = caller_arn.split(":")
     for principal in stmt.principals.get("AWS", []):
         if principal in ("*", caller_arn):
+            return True
+        if principal.isdigit() and len(caller_parts) >= 6 and principal == caller_parts[4]:
             return True
         principal_parts = principal.split(":")
         if (
@@ -284,8 +302,11 @@ def _trust_statement_matches(
     if stmt.effect != effect or not _trust_principal_matches(stmt, caller_arn):
         return False
     context: dict[str, str | list[str]] = {"aws:PrincipalArn": caller_arn}
-    matcher = _statement_allows if effect == "Allow" else _statement_denies
-    return matcher(stmt, "sts:AssumeRole", "*", context, now_iso)
+    if stmt.not_actions:
+        action_applies = all(not _action_matches(p, "sts:AssumeRole") for p in stmt.not_actions)
+    else:
+        action_applies = any(_action_matches(p, "sts:AssumeRole") for p in stmt.actions)
+    return action_applies and _eval_condition_block(stmt.conditions, context, now_iso, effect=effect)
 
 
 # ---------------------------------------------------------------------------
@@ -350,9 +371,11 @@ def oracle_evaluate_action(
         principal.inline_policies
     )
 
-    # --- Step 1: Explicit Deny scan across all identity policies ---
+    # --- Step 1: Explicit Deny scan across identity policies and the boundary ---
+    boundary = principal.permissions_boundary
+    deny_policies = all_policies + ([boundary] if boundary is not None else [])
     deny_sids: list[str] = []
-    for policy in all_policies:
+    for policy in deny_policies:
         for stmt in policy.statements:
             if _statement_denies(stmt, action, resource, ctx, now_iso):
                 deny_sids.append(stmt.sid or "(unnamed)")
@@ -365,7 +388,6 @@ def oracle_evaluate_action(
         )
 
     # --- Step 2: Permissions boundary check ---
-    boundary = principal.permissions_boundary
     if boundary is not None and not boundary.content_unknown:
         boundary_allows = any(
             _statement_allows(stmt, action, resource, ctx, now_iso)
@@ -766,13 +788,14 @@ class OracleGraph:
             for candidate in principals:
                 if candidate.id == p.id:
                     continue
-                if candidate.kind != "role":
+                if candidate.kind != "role" or not p.arn or not candidate.arn:
                     continue
                 # (a) Caller side: does principal allow sts:AssumeRole on this role?
                 caller_result = oracle_evaluate_action(
                     p,
                     "sts:AssumeRole",
-                    candidate.arn or "*",
+                    candidate.arn,
+                    context={"aws:PrincipalArn": p.arn},
                     now_iso=now_iso,
                 )
                 if not caller_result.allowed:
@@ -838,9 +861,15 @@ class OracleGraph:
                             for stmt in trust_statements
                         )
                         has_blocking_deny = any(
-                            stmt.effect == "Deny"
-                            and not stmt.conditions
-                            and oidc_stmt_matches(stmt)
+                            (
+                                not stmt.principals
+                                or "*" in stmt.principals.get("AWS", [])
+                                or oidc_stmt_matches(stmt)
+                            )
+                            and _statement_denies(
+                                stmt, "sts:AssumeRoleWithWebIdentity", p.arn or "*", {}, now_iso,
+                                default_resource_wildcard=True,
+                            )
                             for stmt in trust_statements
                         )
                         if has_github_allow and not has_blocking_deny:

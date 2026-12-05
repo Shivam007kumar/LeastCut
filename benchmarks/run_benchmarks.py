@@ -3,10 +3,10 @@
 LeastCut deterministic end-to-end benchmark over offline fixtures and datasets.
 
 Measures (no network, no randomness — fixed DEFAULT_NOW evaluation):
-  1. iam-vulnerable playground (49 .tf files + 58 rules):
+  1. iam-vulnerable playground (Terraform files from two fixture directories):
      principals, policies, pre-cut escalations, post-cut escalations (0),
      cut actions, verification time, RelateDB vs NetworkX query timings. Usage
-     observations are synthetic S3 and EC2 calls, not production telemetry.
+     observations are synthetic S3 and EC2 calls allowed by the pre-cut policies.
   2. ghaw-samples (15 paired .md + .lock.yml): jobs, unpinned actions,
      toolset bloat, network defaults, id-token:write detection.
 
@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT))
 
-from leastcut.evaluator.iam_eval import find_principal_escalations
+from leastcut.evaluator.iam_eval import evaluate_action, find_principal_escalations
 from leastcut.graph.actor import GraphActor
 from leastcut.graph.loader import load_environment
 from leastcut.graph.queries import (
@@ -31,11 +31,11 @@ from leastcut.graph.queries import (
     query_shortest_path_length,
 )
 from leastcut.graph.schema import init_schema
-from leastcut.models import ObservedUsage
+from leastcut.models import EvalRequest, ObservedUsage
 from leastcut.parsers.ghaw_lock import parse_ghaw_lock
 from leastcut.parsers.ghaw_md import parse_ghaw_markdown
 from leastcut.parsers.rules import load_pathfinding_rules
-from leastcut.parsers.terraform_hcl import parse_terraform_dir
+from leastcut.parsers.terraform_hcl import parse_terraform_files
 from leastcut.solver.pathfinder import find_attack_paths
 from leastcut.solver.rollback_cut import DEFAULT_NOW, compute_rollback_cut
 from leastcut.solver.verify_cut import verify_cut
@@ -61,13 +61,13 @@ def _time(fn, *args, repeat: int = 3, **kwargs):
 def bench_iam_vulnerable() -> dict:
     rules = load_pathfinding_rules(RULES_DIR, cloud="aws")
 
-    principals, policies = [], []
+    principals, policies, tf_files = [], [], []
     for sub in ("privesc-paths", "tool-testing"):
-        d = IAM_VULN / sub
-        if d.is_dir():
-            ps, pols = parse_terraform_dir(d, variables=TF_VARS)
-            principals.extend(ps)
-            policies.extend(pols)
+        files = sorted((IAM_VULN / sub).glob("*.tf"))
+        tf_files.extend(files)
+        ps, pols = parse_terraform_files(files, variables=TF_VARS)
+        principals.extend(ps)
+        policies.extend(pols)
 
     # Pre-cut escalations (pure-Python evaluator)
     t0 = time.perf_counter()
@@ -81,19 +81,26 @@ def bench_iam_vulnerable() -> dict:
     # Attack paths via the solver
     paths = find_attack_paths(principals, rules, now_iso=DEFAULT_NOW)
 
-    # Rollback cut + verification
-    usages = [
-        ObservedUsage(
-            principal_or_workflow_id=p.id,
-            iam_calls=[
-                ("s3:GetObject", "arn:aws:s3:::legitimate-bucket/*"),
-                ("ec2:DescribeInstances", "*"),
-            ],
-        )
-        for p in principals
-    ]
+    # A strict cut must preserve source permissions without granting new access.
+    candidate_calls = (
+        ("s3:GetObject", "arn:aws:s3:::legitimate-bucket/object"),
+        ("ec2:DescribeInstances", "*"),
+    )
+    usages = []
+    for principal in principals:
+        allowed_calls = [
+            (action, resource)
+            for action, resource in candidate_calls
+            if evaluate_action(
+                principal,
+                EvalRequest(principal_id=principal.id, action=action, resource=resource),
+                now_iso=DEFAULT_NOW,
+            ).allowed
+        ]
+        if allowed_calls:
+            usages.append(ObservedUsage(principal_or_workflow_id=principal.id, iam_calls=allowed_calls))
     cut, cut_time = _time(
-        compute_rollback_cut, principals, rules, usages, repeat=1
+        compute_rollback_cut, principals, rules, usages, repeat=1, strict=True
     )
     t0 = time.perf_counter()
     report = verify_cut(cut, principals, rules, usages)
@@ -127,16 +134,21 @@ def bench_iam_vulnerable() -> dict:
         oracle.shortest_path_length, sample_src or "x", "iam-001", repeat=5
     )
 
+    baseline_calls = sum(len(usage.iam_calls) for usage in usages)
     return {
         "rules": len(rules),
         "principals": len(principals),
         "policies": len(policies),
-        "tf_files": sum(1 for _ in IAM_VULN.rglob("*.tf")),
+        "tf_files": len(tf_files),
         "pre_cut_principals": len(triggered),
         "pre_cut_rules": len(pre_cut_rules),
         "attack_paths": len(paths),
         "post_cut_paths": len(report.remaining_attack_paths),
         "cut_actions": len(cut.actions),
+        "baseline_calls": baseline_calls,
+        "baseline_rejected": len(principals) * len(candidate_calls) - baseline_calls,
+        "unsatisfied_usages": len(cut.unsatisfied_usages),
+        "broken_usages": len(report.broken_usages),
         "verified": report.verified,
         "eval_s": eval_time,
         "cut_s": cut_time,
@@ -212,10 +224,10 @@ def main() -> int:
     )
     lines.append("")
     lines.append(
-        "The IAM benchmark creates two synthetic usage calls per principal "
-        "(S3 `GetObject` and EC2 `DescribeInstances`). These fixtures do not represent "
-        "production telemetry. The separate public stress benchmark uses zero usage "
-        "observations and measures zero-usage strict-cut behavior."
+        "The IAM benchmark probes two synthetic calls per principal (S3 `GetObject` and "
+        "EC2 `DescribeInstances`). The strict cut receives only calls allowed by the "
+        "pre-cut fixture policies and cannot synthesize grants. The calls are fixture "
+        "data. The separate public stress benchmark supplies zero usage observations."
     )
     lines.append("")
 
@@ -231,9 +243,13 @@ def main() -> int:
         ("Principals with ≥1 pre-cut escalation", iam["pre_cut_principals"]),
         ("Distinct escalation rules triggered", iam["pre_cut_rules"]),
         ("Attack paths (incl. multi-hop)", iam["attack_paths"]),
+        ("Pre-cut allowed calls supplied to strict cut", iam["baseline_calls"]),
+        ("Pre-cut denied candidates excluded", iam["baseline_rejected"]),
+        ("Strict-cut inputs unsatisfied at baseline", iam["unsatisfied_usages"]),
         ("Post-cut attack paths", iam["post_cut_paths"]),
         ("Cut actions", iam["cut_actions"]),
-        ("Cut verified", "yes ✅" if iam["verified"] else "NO ❌"),
+        ("Broken usages after strict cut", iam["broken_usages"]),
+        ("Strict cut verified", "yes ✅" if iam["verified"] else "NO ❌"),
         ("Escalation scan time (s)", f"{iam['eval_s']:.3f}"),
         ("Rollback-cut time (s)", f"{iam['cut_s']:.3f}"),
         ("Verification time (s)", f"{iam['verify_s']:.3f}"),
@@ -284,8 +300,8 @@ def main() -> int:
     if iam["post_cut_paths"] == 0 and iam["verified"]:
         lines.append(
             f"✅ The rollback cut eliminated **all {iam['attack_paths']} attack "
-            "paths** across the playground while preserving the synthetic usage "
-            "observations, and verification passed."
+            f"paths** across the playground and preserved all {iam['baseline_calls']} "
+            "baseline calls without any new grants."
         )
     else:
         lines.append("❌ Cut did not fully sever the attack surface — investigate.")
@@ -295,7 +311,7 @@ def main() -> int:
     out_path.write_text("\n".join(lines) + "\n")
     print(f"Wrote {out_path}")
     print("\n".join(lines))
-    return 0
+    return 0 if iam["verified"] and iam["unsatisfied_usages"] == 0 else 1
 
 
 if __name__ == "__main__":

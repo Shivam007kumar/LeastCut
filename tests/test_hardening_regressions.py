@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -10,23 +11,35 @@ from threading import Barrier
 import pytest
 from typer.testing import CliRunner
 
+from benchmarks.run_benchmarks import bench_iam_vulnerable
 from leastcut.cli import _load_rules, app
-from leastcut.evaluator.iam_eval import _statement_allows, _statement_denies
+from leastcut.evaluator.iam_eval import (
+    _statement_allows,
+    _statement_denies,
+    evaluate_action,
+)
+from leastcut.evaluator.oidc_trust import matches_oidc_claim
+from leastcut.evaluator.states import can_assume_role
 from leastcut.graph.actor import GraphActor
+from leastcut.graph.loader import load_environment
 from leastcut.models import (
     CutAction,
     CutResult,
     EscalationPermission,
     EscalationRule,
+    EvalRequest,
     IAMPrincipal,
     PolicyDocument,
     PolicyStatement,
     WorkflowSpec,
 )
 from leastcut.parsers.ghaw_lock import parse_ghaw_lock
+from leastcut.parsers.terraform_hcl import parse_terraform_file
 from leastcut.parsers.usage import normalize_usage_targets, parse_usage_jsonl
 from leastcut.solver.patchgen import generate_patches
+from leastcut.solver.pathfinder import find_attack_paths
 from leastcut.solver.verify_cut import verify_cut
+from tests.oracle import OracleGraph, oracle_evaluate_action
 from tests.oracle import _statement_denies as oracle_statement_denies
 
 runner = CliRunner(env={"COLUMNS": "250"})
@@ -377,3 +390,264 @@ def test_patchgen_serializes_restrictive_and_oidc_actions_to_tf_and_json(tmp_pat
     assert trust["Condition"]["StringEquals"]["token.actions.githubusercontent.com:sub"] == (
         "repo:acme/project:ref:refs/heads/main"
     )
+
+
+def test_spaced_hcl_headers_preserve_deny_and_owner_tag(tmp_path: Path) -> None:
+    infra = tmp_path / "infra"
+    infra.mkdir()
+    original = (REAL_SCAN / "infra" / "main.tf").read_text()
+    (infra / "main.tf").write_text(
+        original.replace('resource "aws_iam_role" "github-deploy"', 'resource "aws_iam_role"  "github-deploy"')
+        .replace('resource "aws_iam_role" "ai-agent"', 'resource\t"aws_iam_role"\t"ai-agent"')
+    )
+    output = tmp_path / "patched"
+    usage = REAL_SCAN / "usage" / "telemetry.jsonl"
+    result = runner.invoke(app, [
+        "cut", "--tf-dir", str(infra), "--ghaw-dir", str(REAL_SCAN / "workflows"),
+        "--usage", str(usage), "--out-dir", str(output),
+    ])
+    assert result.exit_code == 0, result.output
+    patched = next(output.rglob("main.tf"))
+    principals, _ = parse_terraform_file(patched)
+    by_name = {principal.name: principal for principal in principals}
+    assert any(
+        stmt.effect == "Deny"
+        for policy in by_name["github-deploy"].inline_policies
+        for stmt in policy.statements
+    )
+    assert by_name["ai-agent"].tags["owner"] == "ai-platform@acme.example"
+
+    verified = runner.invoke(app, ["verify", str(output), "--usage", str(usage)])
+    assert verified.exit_code == 0, verified.output
+
+
+def test_spaced_hcl_policy_and_user_headers(tmp_path: Path) -> None:
+    tf = tmp_path / "main.tf"
+    text = """resource  "aws_iam_policy"  "worker_policy" {
+  name = "worker-policy"
+  policy = jsonencode({ Statement = [] })
+}
+resource "aws_iam_user"  "worker" {
+  name = "worker"
+}
+"""
+    deny = PolicyStatement(effect="Deny", actions=["s3:PutObject"], resources=["*"])
+    cut = CutResult(
+        modified_policies=[PolicyDocument(id="worker_policy", statements=[deny])],
+        actions=[CutAction(action_type="add_owner_tag", target_id="worker",
+                           details={"owner": "worker@example.com"})],
+    )
+    tf.write_text(generate_patches(cut, {tf: text})[tf])
+    principals, policies = parse_terraform_file(tf)
+    assert principals[0].tags["owner"] == "worker@example.com"
+    assert policies[0].statements == [deny]
+
+
+@pytest.mark.parametrize(("operator", "pattern", "value", "expected"), [
+    ("ArnEquals", "arn:aws:iam::123456789012:role/run*", "arn:aws:iam::123456789012:role/runner", True),
+    ("ArnNotEquals", "arn:aws:iam::123456789012:role/run*", "arn:aws:iam::123456789012:role/runner", False),
+    ("ArnLike", "arn:aws:iam::123456789012:role/[rs]*", "arn:aws:iam::123456789012:role/runner", False),
+    ("ArnLike", "arn:aws:iam::123456789012:role/[rs]*", "arn:aws:iam::123456789012:role/[rs]unner", True),
+    ("ArnLike", "arn:*:iam::123456789012:role/*", "arn:aws:iam:wrong::123456789012:role/runner", False),
+    ("StringLike", "[rs]*", "runner", False),
+])
+def test_aws_condition_globs(operator, pattern, value, expected) -> None:
+    allow = PolicyStatement(
+        actions=["s3:GetObject"], resources=["*"], conditions={operator: {"key": pattern}},
+    )
+    principal = IAMPrincipal(
+        id="runner", name="runner", kind="role",
+        inline_policies=[PolicyDocument(id="policy", statements=[allow])],
+    )
+    request = EvalRequest(principal_id=principal.id, action="S3:getobject", context={"key": value})
+    assert evaluate_action(principal, request).allowed is expected
+    assert oracle_evaluate_action(principal, request.action, context=request.context).allowed is expected
+
+
+def test_aws_action_and_resource_globs_treat_brackets_as_literals() -> None:
+    stmt = PolicyStatement(actions=["s3:Get[Or]*"], resources=["arn:aws:s3:::bucket/[rs]f*"])
+    assert not _statement_allows(stmt, "s3:GetObject", "arn:aws:s3:::bucket/[rs]file", {}, None)
+    assert not _statement_allows(stmt, "s3:Get[Or]Object", "arn:aws:s3:::bucket/rfile", {}, None)
+    assert not _statement_allows(stmt, "s3:Get[Or]Object", "arn:aws:s3:::bucket/[rs]FILE", {}, None)
+    assert _statement_allows(stmt, "S3:get[or]Object", "arn:aws:s3:::bucket/[rs]file", {}, None)
+
+
+@pytest.mark.parametrize("context", [{}, {"key": []}, {"key": ""}])
+@pytest.mark.parametrize(("qualifier", "denied"), [("ForAllValues", True), ("ForAnyValue", False)])
+def test_set_conditions_on_empty_request_values(context, qualifier, denied) -> None:
+    stmt = PolicyStatement(
+        effect="Deny", actions=["s3:GetObject"], resources=["*"],
+        conditions={f"{qualifier}:StringEquals": {"key": "expected"}},
+    )
+    assert _statement_denies(stmt, "s3:GetObject", "*", context, None) is denied
+    assert oracle_statement_denies(stmt, "s3:GetObject", "*", context, None) is denied
+
+
+@pytest.mark.parametrize("conditions", [{}, {"UnknownOperator": {"key": "value"}}])
+def test_permissions_boundary_explicit_deny_overrides_allow(conditions) -> None:
+    allow = PolicyStatement(actions=["s3:*"], resources=["*"])
+    deny = PolicyStatement(
+        sid="BoundaryDeny", effect="Deny", actions=["s3:PutObject"],
+        resources=["*"], conditions=conditions,
+    )
+    principal = IAMPrincipal(
+        id="runner", name="runner", kind="role",
+        inline_policies=[PolicyDocument(id="source", statements=[allow])],
+        permissions_boundary=PolicyDocument(id="boundary", statements=[allow, deny]),
+    )
+    request = EvalRequest(principal_id=principal.id, action="s3:PutObject")
+    for decision in (evaluate_action(principal, request), oracle_evaluate_action(principal, request.action)):
+        assert decision.allowed is False
+        assert decision.explicit_deny is True
+        assert decision.matching_deny_sids == ["BoundaryDeny"]
+    assert evaluate_action(principal, request.model_copy(update={"action": "s3:GetObject"})).allowed
+
+
+def test_assume_role_passes_principal_arn_to_caller_policy() -> None:
+    caller_arn = "arn:aws:iam::123456789012:user/build-runner"
+    target_arn = "arn:aws:iam::123456789012:role/deploy"
+    caller = IAMPrincipal(
+        id="runner", name="runner", kind="user", arn=caller_arn,
+        inline_policies=[PolicyDocument(id="caller", statements=[PolicyStatement(
+            actions=["sts:AssumeRole"], resources=[target_arn],
+            conditions={"ArnEquals": {"aws:PrincipalArn": "arn:aws:iam::123456789012:user/build-*"}},
+        )])],
+    )
+    target = IAMPrincipal(
+        id="deploy", name="deploy", kind="role", arn=target_arn,
+        assume_role_policy=PolicyDocument(id="trust", statements=[PolicyStatement(
+            actions=["sts:AssumeRole"], principals={"AWS": ["arn:aws:iam::123456789012:root"]},
+        )]),
+    )
+    assert can_assume_role(caller, target)
+    assert not can_assume_role(caller.model_copy(update={"arn": caller_arn.replace("build", "other")}), target)
+    oracle = OracleGraph()
+    oracle.build([caller, target], [])
+    assert oracle.attack_edge_count().get("ASSUMES") == 1
+
+
+def test_oidc_trust_deny_without_resource_blocks_cross_plane_path() -> None:
+    issuer = "token.actions.githubusercontent.com"
+    principals = {"Federated": [f"arn:aws:iam::123456789012:oidc-provider/{issuer}"]}
+    action = "sts:AssumeRoleWithWebIdentity"
+    claims = {f"{issuer}:aud": "sts.amazonaws.com"}
+    allow = PolicyStatement(actions=[action], principals=principals, conditions={"StringEquals": claims})
+    deny = PolicyStatement(effect="Deny", actions=[action], principals=principals)
+    trust = PolicyDocument(id="trust", statements=[allow])
+    role = IAMPrincipal(
+        id="deploy", name="deploy", kind="role", arn="arn:aws:iam::123456789012:role/deploy",
+        inline_policies=[PolicyDocument(id="policy", statements=[PolicyStatement(
+            actions=["iam:CreatePolicyVersion"], resources=["*"],
+        )])],
+        assume_role_policy=trust,
+    )
+    rule = EscalationRule(
+        id="versioning", required_permissions=[EscalationPermission(permission="iam:CreatePolicyVersion")],
+    )
+    workflow = WorkflowSpec(id="workflow", name="workflow", id_token_write=True)
+    assert any(path.path_type == "cross-plane" for path in find_attack_paths([role], [rule], [workflow]))
+    assert matches_oidc_claim(trust, claims)
+
+    trust.statements.append(deny)
+    assert not matches_oidc_claim(trust, claims)
+    paths = find_attack_paths([role], [rule], [workflow])
+    assert [(path.source, path.path_type) for path in paths] == [(role.id, "direct")]
+    oracle = OracleGraph()
+    oracle.build([role], [rule], [workflow])
+    assert oracle.attack_edge_count().get("OIDC_TRUSTS", 0) == 0
+    with GraphActor(":memory:") as actor:
+        assert load_environment(actor, [role], [rule], [workflow])["oidc_trusts_edges"] == 0
+
+
+@pytest.mark.parametrize("tail", ["", "}junk", ', "x": [}'])
+def test_truncated_or_malformed_json_document_is_rejected(tmp_path: Path, tail: str) -> None:
+    source = tmp_path / "cloudtrail.json"
+    record = {"eventName": "GetObject", "userIdentity": {"userName": "worker"}}
+    source.write_text('{"Records": [' + json.dumps(record) + "]" + tail)
+    with pytest.raises(ValueError, match="Invalid telemetry JSON"):
+        parse_usage_jsonl(source)
+
+
+@pytest.mark.parametrize("record", [{}, {"unknown": "value"}])
+def test_unrecognized_jsonl_telemetry_is_rejected(tmp_path: Path, record: dict) -> None:
+    source = tmp_path / "usage.jsonl"
+    source.write_text(json.dumps(record) + "\n")
+    with pytest.raises(ValueError, match="line 1: Unrecognized telemetry object"):
+        parse_usage_jsonl(source)
+
+
+def test_usage_fifo_reads_stream_once(tmp_path: Path) -> None:
+    fifo = tmp_path / "usage-pipe"
+    os.mkfifo(fifo)
+    payload = '{"principal_id":"worker","iam_calls":[["s3:GetObject","*"]]}\n'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        written = pool.submit(fifo.write_text, payload)
+        usages = parse_usage_jsonl(fifo)
+        assert written.result(timeout=5) == len(payload)
+    assert [usage.iam_calls for usage in usages] == [[("s3:GetObject", "*")]]
+
+
+def test_assumed_role_usage_does_not_cross_account_boundaries(tmp_path: Path) -> None:
+    source = tmp_path / "cloudtrail.json"
+    source.write_text(json.dumps({"Records": [{
+        "eventSource": "s3.amazonaws.com", "eventName": "GetObject",
+        "userIdentity": {"arn": "arn:aws:sts::999999999999:assumed-role/worker/session"},
+    }]}))
+    usages = parse_usage_jsonl(source)
+    foreign_arn = "arn:aws:iam::999999999999:role/worker"
+    assert usages[0].principal_or_workflow_id == foreign_arn
+    local = IAMPrincipal(id="local", name="worker", kind="role",
+                         arn="arn:aws:iam::123456789012:role/worker")
+    with pytest.raises(ValueError, match=foreign_arn):
+        normalize_usage_targets(usages, [local], [], strict=True)
+    report = verify_cut(CutResult(), [local], [], usages, strict_usage_matching=True)
+    assert report.verified is False
+    assert report.broken_usages == [f"Usage could not be matched to a principal or workflow: {foreign_arn}"]
+
+    remote = IAMPrincipal(id="remote", name="worker", kind="role",
+                          arn="arn:aws:iam::999999999999:role/service/worker")
+    normalized, _ = normalize_usage_targets(usages, [local, remote], [], strict=True)
+    assert normalized[0].principal_or_workflow_id == remote.id
+
+
+def test_verify_persisted_graph_enforces_observed_usage(tmp_path: Path) -> None:
+    principal = IAMPrincipal(
+        id="worker", name="worker", kind="user",
+        inline_policies=[PolicyDocument(id="worker-policy", statements=[
+            PolicyStatement(actions=["s3:GetObject", "s3:PutObject"], resources=["*"]),
+            PolicyStatement(effect="Deny", actions=["s3:PutObject"], resources=["*"]),
+        ])],
+    )
+    graph = tmp_path / "clean.rl"
+    with GraphActor(str(graph)) as actor:
+        load_environment(actor, [principal], [])
+
+    usage = tmp_path / "usage.jsonl"
+    usage.write_text('{"principal_id":"worker","action":"s3:PutObject"}\n')
+    failed = runner.invoke(app, ["verify", str(graph), "--usage", str(usage)])
+    assert failed.exit_code == 1, failed.output
+    assert any("Broken usages" in line and "1 ❌" in line for line in failed.output.splitlines())
+    assert "action=s3:PutObject" in failed.output
+
+    usage.write_text('{"principal_id":"worker","action":"s3:GetObject"}\n')
+    passed = runner.invoke(app, ["verify", str(graph), "--usage", str(usage)])
+    assert passed.exit_code == 0, passed.output
+    assert any("Broken usages" in line and "0 ✅" in line for line in passed.output.splitlines())
+
+    old_graph = tmp_path / "legacy.rl"
+    with GraphActor(str(old_graph)) as actor:
+        actor.execute("CREATE (:Principal {id: 'worker'})")
+        actor.commit()
+    legacy = runner.invoke(app, ["verify", str(old_graph), "--usage", str(usage)])
+    assert legacy.exit_code == 2, legacy.output
+    assert "Graph lacks verification details" in legacy.output
+
+
+def test_benchmark_counts_parsed_files_and_verifies_strict_baseline() -> None:
+    result = bench_iam_vulnerable()
+    assert result["tf_files"] == 45
+    assert result["baseline_calls"] > 0
+    assert result["baseline_rejected"] > 0
+    assert result["unsatisfied_usages"] == result["broken_usages"] == 0
+    assert result["post_cut_paths"] == 0
+    assert result["verified"] is True

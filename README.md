@@ -123,12 +123,12 @@ The explorer has no authentication and binds to `127.0.0.1` by default. Keep it
 on loopback; setting `--host` to a network interface exposes the scan data to
 anyone who can reach that address.
 
-The same commands work on the full `iam-vulnerable` playground:
+Run a strict cut on the playground's tool testing fixtures with a permitted EC2 observation:
 
 ```bash
 .venv/bin/leastcut cut \
   --tf-dir data/datasets/iam-vulnerable/tool-testing \
-  --usage <(echo '{"principal_id":"fn2-exploitableResourceConstraint-user","action":"s3:GetObject","resource":"*"}')
+  --usage <(echo '{"principal_id":"fn1-privesc3-partial-user","action":"ec2:DescribeInstances","resource":"*"}')
 ```
 
 ## What the verifier checks
@@ -145,13 +145,16 @@ For every candidate cut:
 
 Tampered or emptied cut actions fail verification and the CLI refuses to write files.
 
-## Verified benchmark (measured, not estimated)
+To verify usage on a persisted `.rl` graph, pass `--usage` to `leastcut verify` as with a directory.
+Graphs created before policy and workflow details were stored need to be rebuilt from source
+before they can verify observed usage.
+
+## Verified benchmark
 
 The offline fixture benchmark is in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md). Its IAM run
-uses generated observations (two synthetic calls per principal: S3 `GetObject` and EC2
-`DescribeInstances`); it is a parser/solver fixture, not production telemetry. The optional public
-stress pass runs strict cuts with zero usage observations, so it measures zero-usage cut behavior
-and does not establish usage-preservation performance. The public repository and 5,000-principal
+uses two synthetic calls per principal, S3 `GetObject` and EC2 `DescribeInstances`. It passes
+only the calls allowed by the pre-cut fixture policies to the strict cut. The optional public
+stress pass runs strict cuts with zero usage observations. The public repository and 5,000-principal
 measurements are in
 [`benchmarks/PUBLIC_RESULTS.md`](benchmarks/PUBLIC_RESULTS.md); source clones remain outside git
 under `/tmp/leastcut_real_bench`. Results distinguish parser output from a live AWS account scan
@@ -161,15 +164,17 @@ From `benchmarks/RESULTS.md` (deterministic run, evaluation instant 2026-12-03T0
 
 | Metric | Value |
 |---|---|
-| Terraform files parsed | 47 |
+| Terraform files parsed | 45 |
 | Escalation rules loaded | 58 |
 | IAM principals parsed | 89 |
 | Principals with ≥1 pre-cut escalation | 62 |
 | Attack paths (incl. multi-hop) | 310 |
+| Pre-cut allowed calls supplied to strict cut | 22 |
+| Broken usages after strict cut | **0** |
 | Post-cut attack paths | **0** |
-| Cut actions | 94 |
-| Cut verified | **yes** |
-| Escalation scan / cut / verify time | 0.028 s / 0.060 s / 0.039 s |
+| Cut actions | 256 |
+| Strict cut verified | **yes** |
+| Escalation scan / cut / verify time | 0.022 s / 0.030 s / 0.055 s |
 | RelateDB vs NetworkX pair parity | 310 / 310 |
 | gh-aw workflows / jobs parsed | 15 / 123 |
 | Unpinned action references found | 122 |
