@@ -1,0 +1,2173 @@
+{
+  "after": {
+    "attackPaths": [],
+    "edges": [
+      {
+        "kind": "policy",
+        "label": "Attached policy",
+        "source": "principal:ai-agent",
+        "target": "policy:ai-agent-policy"
+      },
+      {
+        "kind": "policy",
+        "label": "Inline policy",
+        "source": "principal:ai-agent",
+        "target": "policy:ai-agent/inline-deny-ai-agent-iam-PassRole"
+      },
+      {
+        "kind": "policy",
+        "label": "Inline policy",
+        "source": "principal:ai-agent",
+        "target": "policy:ai-agent/inline-deny-ai-agent-lambda-CreateFunction"
+      },
+      {
+        "kind": "policy",
+        "label": "Inline policy",
+        "source": "principal:ai-agent",
+        "target": "policy:ai-agent/inline-deny-ai-agent-lambda-InvokeFunction"
+      },
+      {
+        "kind": "usage",
+        "label": "bedrock:InvokeModel",
+        "source": "principal:ai-agent",
+        "target": "usage:principal/ai-agent/IAM call/bedrock:InvokeModel/arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4"
+      },
+      {
+        "kind": "usage",
+        "label": "bedrock:ListFoundationModels",
+        "source": "principal:ai-agent",
+        "target": "usage:principal/ai-agent/IAM call/bedrock:ListFoundationModels/*"
+      },
+      {
+        "kind": "policy",
+        "label": "Attached policy",
+        "source": "principal:app-worker",
+        "target": "policy:app-worker-policy"
+      },
+      {
+        "kind": "usage",
+        "label": "s3:GetObject",
+        "source": "principal:app-worker",
+        "target": "usage:principal/app-worker/IAM call/s3:GetObject/arn:aws:s3:::acme-data/*"
+      },
+      {
+        "kind": "policy",
+        "label": "Attached policy",
+        "source": "principal:github-deploy",
+        "target": "policy:github-deploy-policy"
+      },
+      {
+        "kind": "policy",
+        "label": "Inline policy",
+        "source": "principal:github-deploy",
+        "target": "policy:github-deploy/inline-deny-github-deploy-iam-CreatePolicyVersion"
+      },
+      {
+        "kind": "usage",
+        "label": "s3:GetObject",
+        "source": "principal:github-deploy",
+        "target": "usage:principal/github-deploy/IAM call/s3:GetObject/arn:aws:s3:::acme-artifacts/*"
+      },
+      {
+        "kind": "oidc",
+        "label": "Candidate OIDC trust",
+        "source": "workflow:ci-triage",
+        "target": "principal:github-deploy"
+      },
+      {
+        "kind": "usage",
+        "label": "api.github.com",
+        "source": "workflow:ci-triage",
+        "target": "usage:workflow/ci-triage/Domain/api.github.com/"
+      },
+      {
+        "kind": "usage",
+        "label": "issues",
+        "source": "workflow:ci-triage",
+        "target": "usage:workflow/ci-triage/Tool/issues/"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "ai-agent-policy",
+        "key": "policy:ai-agent-policy",
+        "kind": "policy",
+        "name": "ai-agent-policy",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:policy/ai-agent-policy",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "ai-agent-policy",
+          "source": "infra/main.tf",
+          "statementCount": 2
+        }
+      },
+      {
+        "id": "ai-agent/inline-deny-ai-agent-iam-PassRole",
+        "key": "policy:ai-agent/inline-deny-ai-agent-iam-PassRole",
+        "kind": "policy",
+        "name": "LeastCutDeny-iam-PassRole",
+        "properties": {
+          "arn": "",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "inline-deny-ai-agent-iam-PassRole",
+          "source": "",
+          "statementCount": 1
+        }
+      },
+      {
+        "id": "ai-agent/inline-deny-ai-agent-lambda-CreateFunction",
+        "key": "policy:ai-agent/inline-deny-ai-agent-lambda-CreateFunction",
+        "kind": "policy",
+        "name": "LeastCutDeny-lambda-CreateFunction",
+        "properties": {
+          "arn": "",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "inline-deny-ai-agent-lambda-CreateFunction",
+          "source": "",
+          "statementCount": 1
+        }
+      },
+      {
+        "id": "ai-agent/inline-deny-ai-agent-lambda-InvokeFunction",
+        "key": "policy:ai-agent/inline-deny-ai-agent-lambda-InvokeFunction",
+        "kind": "policy",
+        "name": "LeastCutDeny-lambda-InvokeFunction",
+        "properties": {
+          "arn": "",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "inline-deny-ai-agent-lambda-InvokeFunction",
+          "source": "",
+          "statementCount": 1
+        }
+      },
+      {
+        "id": "app-worker-policy",
+        "key": "policy:app-worker-policy",
+        "kind": "policy",
+        "name": "app-worker-policy",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:policy/app-worker-policy",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "app-worker-policy",
+          "source": "infra/main.tf",
+          "statementCount": 1
+        }
+      },
+      {
+        "id": "github-deploy-policy",
+        "key": "policy:github-deploy-policy",
+        "kind": "policy",
+        "name": "github-deploy-policy",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:policy/github-deploy-policy",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "github-deploy-policy",
+          "source": "infra/main.tf",
+          "statementCount": 2
+        }
+      },
+      {
+        "id": "github-deploy/inline-deny-github-deploy-iam-CreatePolicyVersion",
+        "key": "policy:github-deploy/inline-deny-github-deploy-iam-CreatePolicyVersion",
+        "kind": "policy",
+        "name": "LeastCutDeny-iam-CreatePolicyVersion",
+        "properties": {
+          "arn": "",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "inline-deny-github-deploy-iam-CreatePolicyVersion",
+          "source": "",
+          "statementCount": 1
+        }
+      },
+      {
+        "id": "ai-agent",
+        "key": "principal:ai-agent",
+        "kind": "principal",
+        "name": "ai-agent",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:role/ai-agent",
+          "identityType": "role",
+          "ownerFinding": false,
+          "tags": {
+            "owner": "ai-platform@acme.example"
+          }
+        }
+      },
+      {
+        "id": "app-worker",
+        "key": "principal:app-worker",
+        "kind": "principal",
+        "name": "app-worker",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:role/app-worker",
+          "identityType": "role",
+          "ownerFinding": false,
+          "tags": {
+            "owner": "app-team@acme.example"
+          }
+        }
+      },
+      {
+        "id": "github-deploy",
+        "key": "principal:github-deploy",
+        "kind": "principal",
+        "name": "github-deploy",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:role/github-deploy",
+          "identityType": "role",
+          "ownerFinding": false,
+          "tags": {}
+        }
+      },
+      {
+        "id": "cloudformation-001",
+        "key": "rule:cloudformation-001",
+        "kind": "rule",
+        "name": "iam:PassRole + cloudformation:CreateStack",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "cloudformation"
+          ]
+        }
+      },
+      {
+        "id": "cloudformation-002",
+        "key": "rule:cloudformation-002",
+        "kind": "rule",
+        "name": "cloudformation:UpdateStack",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "cloudformation",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "cloudformation-003",
+        "key": "rule:cloudformation-003",
+        "kind": "rule",
+        "name": "iam:PassRole + cloudformation:CreateStackSet + cloudformation:CreateStackInstances",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "cloudformation"
+          ]
+        }
+      },
+      {
+        "id": "cloudformation-004",
+        "key": "rule:cloudformation-004",
+        "kind": "rule",
+        "name": "iam:PassRole + cloudformation:UpdateStackSet",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "cloudformation"
+          ]
+        }
+      },
+      {
+        "id": "cloudformation-005",
+        "key": "rule:cloudformation-005",
+        "kind": "rule",
+        "name": "cloudformation:CreateChangeSet + cloudformation:ExecuteChangeSet",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "cloudformation",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "codebuild-001",
+        "key": "rule:codebuild-001",
+        "kind": "rule",
+        "name": "iam:PassRole + codebuild:CreateProject + codebuild:StartBuild",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "codebuild"
+          ]
+        }
+      },
+      {
+        "id": "codebuild-002",
+        "key": "rule:codebuild-002",
+        "kind": "rule",
+        "name": "codebuild:StartBuild",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "codebuild",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "codebuild-003",
+        "key": "rule:codebuild-003",
+        "kind": "rule",
+        "name": "codebuild:StartBuildBatch",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "codebuild",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "codebuild-004",
+        "key": "rule:codebuild-004",
+        "kind": "rule",
+        "name": "iam:PassRole + codebuild:CreateProject + codebuild:StartBuildBatch",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "codebuild"
+          ]
+        }
+      },
+      {
+        "id": "ec2-001",
+        "key": "rule:ec2-001",
+        "kind": "rule",
+        "name": "iam:PassRole + ec2:RunInstances",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ec2-002",
+        "key": "rule:ec2-002",
+        "kind": "rule",
+        "name": "ec2:ModifyInstanceAttribute + ec2:StopInstances + ec2:StartInstances",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ec2-003",
+        "key": "rule:ec2-003",
+        "kind": "rule",
+        "name": "iam:PassRole + ec2:RequestSpotInstances",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ec2-005",
+        "key": "rule:ec2-005",
+        "kind": "rule",
+        "name": "ec2:CreateLaunchTemplateVersion + ec2:ModifyLaunchTemplate",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "iam",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "glue-001",
+        "key": "rule:glue-001",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:CreateDevEndpoint",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-002",
+        "key": "rule:glue-002",
+        "kind": "rule",
+        "name": "glue:UpdateDevEndpoint",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-003",
+        "key": "rule:glue-003",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:CreateJob + glue:StartJobRun",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-004",
+        "key": "rule:glue-004",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:CreateJob + glue:CreateTrigger",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-005",
+        "key": "rule:glue-005",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:UpdateJob + glue:StartJobRun",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-006",
+        "key": "rule:glue-006",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:UpdateJob + glue:CreateTrigger",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-007",
+        "key": "rule:glue-007",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:CreateSession + glue:RunStatement",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "iam-001",
+        "key": "rule:iam-001",
+        "kind": "rule",
+        "name": "iam:CreatePolicyVersion",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-002",
+        "key": "rule:iam-002",
+        "kind": "rule",
+        "name": "iam:CreateAccessKey",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-003",
+        "key": "rule:iam-003",
+        "kind": "rule",
+        "name": "iam:CreateAccessKey + iam:DeleteAccessKey",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-004",
+        "key": "rule:iam-004",
+        "kind": "rule",
+        "name": "iam:CreateLoginProfile",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-005",
+        "key": "rule:iam-005",
+        "kind": "rule",
+        "name": "iam:PutRolePolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-006",
+        "key": "rule:iam-006",
+        "kind": "rule",
+        "name": "iam:UpdateLoginProfile",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-007",
+        "key": "rule:iam-007",
+        "kind": "rule",
+        "name": "iam:PutUserPolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-008",
+        "key": "rule:iam-008",
+        "kind": "rule",
+        "name": "iam:AttachUserPolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-009",
+        "key": "rule:iam-009",
+        "kind": "rule",
+        "name": "iam:AttachRolePolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-010",
+        "key": "rule:iam-010",
+        "kind": "rule",
+        "name": "iam:AttachGroupPolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-011",
+        "key": "rule:iam-011",
+        "kind": "rule",
+        "name": "iam:PutGroupPolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-012",
+        "key": "rule:iam-012",
+        "kind": "rule",
+        "name": "iam:UpdateAssumeRolePolicy",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-013",
+        "key": "rule:iam-013",
+        "kind": "rule",
+        "name": "iam:AddUserToGroup",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-014",
+        "key": "rule:iam-014",
+        "kind": "rule",
+        "name": "iam:AttachRolePolicy + sts:AssumeRole",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-015",
+        "key": "rule:iam-015",
+        "kind": "rule",
+        "name": "iam:AttachUserPolicy + iam:CreateAccessKey",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-016",
+        "key": "rule:iam-016",
+        "kind": "rule",
+        "name": "iam:CreatePolicyVersion + sts:AssumeRole",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam",
+            "sts"
+          ]
+        }
+      },
+      {
+        "id": "iam-017",
+        "key": "rule:iam-017",
+        "kind": "rule",
+        "name": "iam:PutRolePolicy + sts:AssumeRole",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam",
+            "sts"
+          ]
+        }
+      },
+      {
+        "id": "iam-018",
+        "key": "rule:iam-018",
+        "kind": "rule",
+        "name": "iam:PutUserPolicy + iam:CreateAccessKey",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-019",
+        "key": "rule:iam-019",
+        "kind": "rule",
+        "name": "iam:AttachRolePolicy + iam:UpdateAssumeRolePolicy",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-020",
+        "key": "rule:iam-020",
+        "kind": "rule",
+        "name": "iam:CreatePolicyVersion + iam:UpdateAssumeRolePolicy",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-021",
+        "key": "rule:iam-021",
+        "kind": "rule",
+        "name": "iam:PutRolePolicy + iam:UpdateAssumeRolePolicy",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "lambda-001",
+        "key": "rule:lambda-001",
+        "kind": "rule",
+        "name": "iam:PassRole + lambda:CreateFunction + lambda:InvokeFunction",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-002",
+        "key": "rule:lambda-002",
+        "kind": "rule",
+        "name": "iam:PassRole + lambda:CreateFunction + lambda:CreateEventSourceMapping",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-003",
+        "key": "rule:lambda-003",
+        "kind": "rule",
+        "name": "lambda:UpdateFunctionCode",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-004",
+        "key": "rule:lambda-004",
+        "kind": "rule",
+        "name": "lambda:UpdateFunctionCode + lambda:InvokeFunction",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-005",
+        "key": "rule:lambda-005",
+        "kind": "rule",
+        "name": "lambda:UpdateFunctionCode + lambda:AddPermission",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-006",
+        "key": "rule:lambda-006",
+        "kind": "rule",
+        "name": "iam:PassRole + lambda:CreateFunction + lambda:AddPermission",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-001",
+        "key": "rule:sagemaker-001",
+        "kind": "rule",
+        "name": "iam:PassRole + sagemaker:CreateNotebookInstance",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "sagemaker"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-002",
+        "key": "rule:sagemaker-002",
+        "kind": "rule",
+        "name": "iam:PassRole + sagemaker:CreateTrainingJob",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "sagemaker"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-003",
+        "key": "rule:sagemaker-003",
+        "kind": "rule",
+        "name": "iam:PassRole + sagemaker:CreateProcessingJob",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "sagemaker"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-004",
+        "key": "rule:sagemaker-004",
+        "kind": "rule",
+        "name": "sagemaker:CreatePresignedNotebookInstanceUrl",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "sagemaker"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-005",
+        "key": "rule:sagemaker-005",
+        "kind": "rule",
+        "name": "sagemaker:CreateNotebookInstanceLifecycleConfig + sagemaker:StopNotebookInstance + sagemaker:UpdateNotebookInstance + sagemaker:StartNotebookInstance",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "sagemaker",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "ssm-001",
+        "key": "rule:ssm-001",
+        "kind": "rule",
+        "name": "ssm:StartSession",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "ssm",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ssm-002",
+        "key": "rule:ssm-002",
+        "kind": "rule",
+        "name": "ssm:SendCommand",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "ssm",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ssm-003",
+        "key": "rule:ssm-003",
+        "kind": "rule",
+        "name": "iam:PassRole + ssm:CreateDocument + ssm:StartAutomationExecution",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "ssm"
+          ]
+        }
+      },
+      {
+        "id": "stepfunctions-001",
+        "key": "rule:stepfunctions-001",
+        "kind": "rule",
+        "name": "iam:PassRole + states:CreateStateMachine + states:StartExecution",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "stepfunctions"
+          ]
+        }
+      },
+      {
+        "id": "stepfunctions-002",
+        "key": "rule:stepfunctions-002",
+        "kind": "rule",
+        "name": "states:UpdateStateMachine + states:StartExecution",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "iam",
+            "stepfunctions"
+          ]
+        }
+      },
+      {
+        "id": "sts-001",
+        "key": "rule:sts-001",
+        "kind": "rule",
+        "name": "sts:AssumeRole",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "sts"
+          ]
+        }
+      },
+      {
+        "id": "principal/ai-agent/IAM call/bedrock:InvokeModel/arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4",
+        "key": "usage:principal/ai-agent/IAM call/bedrock:InvokeModel/arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4",
+        "kind": "usage",
+        "name": "bedrock:InvokeModel",
+        "properties": {
+          "observation": "IAM call",
+          "resource": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4"
+        }
+      },
+      {
+        "id": "principal/ai-agent/IAM call/bedrock:ListFoundationModels/*",
+        "key": "usage:principal/ai-agent/IAM call/bedrock:ListFoundationModels/*",
+        "kind": "usage",
+        "name": "bedrock:ListFoundationModels",
+        "properties": {
+          "observation": "IAM call",
+          "resource": "*"
+        }
+      },
+      {
+        "id": "principal/app-worker/IAM call/s3:GetObject/arn:aws:s3:::acme-data/*",
+        "key": "usage:principal/app-worker/IAM call/s3:GetObject/arn:aws:s3:::acme-data/*",
+        "kind": "usage",
+        "name": "s3:GetObject",
+        "properties": {
+          "observation": "IAM call",
+          "resource": "arn:aws:s3:::acme-data/*"
+        }
+      },
+      {
+        "id": "principal/github-deploy/IAM call/s3:GetObject/arn:aws:s3:::acme-artifacts/*",
+        "key": "usage:principal/github-deploy/IAM call/s3:GetObject/arn:aws:s3:::acme-artifacts/*",
+        "kind": "usage",
+        "name": "s3:GetObject",
+        "properties": {
+          "observation": "IAM call",
+          "resource": "arn:aws:s3:::acme-artifacts/*"
+        }
+      },
+      {
+        "id": "workflow/ci-triage/Domain/api.github.com/",
+        "key": "usage:workflow/ci-triage/Domain/api.github.com/",
+        "kind": "usage",
+        "name": "api.github.com",
+        "properties": {
+          "observation": "Domain",
+          "resource": ""
+        }
+      },
+      {
+        "id": "workflow/ci-triage/Tool/issues/",
+        "key": "usage:workflow/ci-triage/Tool/issues/",
+        "kind": "usage",
+        "name": "issues",
+        "properties": {
+          "observation": "Tool",
+          "resource": ""
+        }
+      },
+      {
+        "id": "ci-triage",
+        "key": "workflow:ci-triage",
+        "kind": "workflow",
+        "name": "CI Issue Triage",
+        "properties": {
+          "bash": [
+            "*"
+          ],
+          "idTokenWrite": true,
+          "network": [
+            "api.github.com"
+          ],
+          "permissions": {
+            "contents": "read",
+            "id-token": "write",
+            "issues": "read"
+          },
+          "source": "workflows/ci-triage.md",
+          "toolsets": [
+            "issues"
+          ]
+        }
+      }
+    ],
+    "removedEdges": [
+      {
+        "kind": "escalates",
+        "label": "Modeled escalation",
+        "source": "principal:ai-agent",
+        "target": "rule:lambda-001"
+      },
+      {
+        "kind": "escalates",
+        "label": "Modeled escalation",
+        "source": "principal:github-deploy",
+        "target": "rule:iam-001"
+      }
+    ]
+  },
+  "before": {
+    "attackPaths": [
+      {
+        "hops": 1,
+        "pathNodes": [
+          "principal:ai-agent"
+        ],
+        "ruleIds": [
+          "rule:lambda-001"
+        ],
+        "source": "principal:ai-agent",
+        "target": "rule:lambda-001",
+        "type": "direct"
+      },
+      {
+        "hops": 1,
+        "pathNodes": [
+          "principal:github-deploy"
+        ],
+        "ruleIds": [
+          "rule:iam-001"
+        ],
+        "source": "principal:github-deploy",
+        "target": "rule:iam-001",
+        "type": "direct"
+      },
+      {
+        "hops": 2,
+        "pathNodes": [
+          "workflow:ci-triage",
+          "principal:github-deploy"
+        ],
+        "ruleIds": [
+          "rule:iam-001"
+        ],
+        "source": "workflow:ci-triage",
+        "target": "rule:iam-001",
+        "type": "cross-plane"
+      }
+    ],
+    "edges": [
+      {
+        "kind": "policy",
+        "label": "Attached policy",
+        "source": "principal:ai-agent",
+        "target": "policy:ai-agent-policy"
+      },
+      {
+        "kind": "escalates",
+        "label": "Modeled escalation",
+        "source": "principal:ai-agent",
+        "target": "rule:lambda-001"
+      },
+      {
+        "kind": "usage",
+        "label": "bedrock:InvokeModel",
+        "source": "principal:ai-agent",
+        "target": "usage:principal/ai-agent/IAM call/bedrock:InvokeModel/arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4"
+      },
+      {
+        "kind": "usage",
+        "label": "bedrock:ListFoundationModels",
+        "source": "principal:ai-agent",
+        "target": "usage:principal/ai-agent/IAM call/bedrock:ListFoundationModels/*"
+      },
+      {
+        "kind": "policy",
+        "label": "Attached policy",
+        "source": "principal:app-worker",
+        "target": "policy:app-worker-policy"
+      },
+      {
+        "kind": "usage",
+        "label": "s3:GetObject",
+        "source": "principal:app-worker",
+        "target": "usage:principal/app-worker/IAM call/s3:GetObject/arn:aws:s3:::acme-data/*"
+      },
+      {
+        "kind": "policy",
+        "label": "Attached policy",
+        "source": "principal:github-deploy",
+        "target": "policy:github-deploy-policy"
+      },
+      {
+        "kind": "escalates",
+        "label": "Modeled escalation",
+        "source": "principal:github-deploy",
+        "target": "rule:iam-001"
+      },
+      {
+        "kind": "usage",
+        "label": "s3:GetObject",
+        "source": "principal:github-deploy",
+        "target": "usage:principal/github-deploy/IAM call/s3:GetObject/arn:aws:s3:::acme-artifacts/*"
+      },
+      {
+        "kind": "oidc",
+        "label": "Candidate OIDC trust",
+        "source": "workflow:ci-triage",
+        "target": "principal:github-deploy"
+      },
+      {
+        "kind": "usage",
+        "label": "api.github.com",
+        "source": "workflow:ci-triage",
+        "target": "usage:workflow/ci-triage/Domain/api.github.com/"
+      },
+      {
+        "kind": "usage",
+        "label": "issues",
+        "source": "workflow:ci-triage",
+        "target": "usage:workflow/ci-triage/Tool/issues/"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "ai-agent-policy",
+        "key": "policy:ai-agent-policy",
+        "kind": "policy",
+        "name": "ai-agent-policy",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:policy/ai-agent-policy",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "ai-agent-policy",
+          "source": "infra/main.tf",
+          "statementCount": 2
+        }
+      },
+      {
+        "id": "app-worker-policy",
+        "key": "policy:app-worker-policy",
+        "kind": "policy",
+        "name": "app-worker-policy",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:policy/app-worker-policy",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "app-worker-policy",
+          "source": "infra/main.tf",
+          "statementCount": 1
+        }
+      },
+      {
+        "id": "github-deploy-policy",
+        "key": "policy:github-deploy-policy",
+        "kind": "policy",
+        "name": "github-deploy-policy",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:policy/github-deploy-policy",
+          "awsManaged": false,
+          "contentUnknown": false,
+          "policyId": "github-deploy-policy",
+          "source": "infra/main.tf",
+          "statementCount": 2
+        }
+      },
+      {
+        "id": "ai-agent",
+        "key": "principal:ai-agent",
+        "kind": "principal",
+        "name": "ai-agent",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:role/ai-agent",
+          "identityType": "role",
+          "ownerFinding": true,
+          "tags": {}
+        }
+      },
+      {
+        "id": "app-worker",
+        "key": "principal:app-worker",
+        "kind": "principal",
+        "name": "app-worker",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:role/app-worker",
+          "identityType": "role",
+          "ownerFinding": false,
+          "tags": {
+            "owner": "app-team@acme.example"
+          }
+        }
+      },
+      {
+        "id": "github-deploy",
+        "key": "principal:github-deploy",
+        "kind": "principal",
+        "name": "github-deploy",
+        "properties": {
+          "arn": "arn:aws:iam::123456789012:role/github-deploy",
+          "identityType": "role",
+          "ownerFinding": false,
+          "tags": {}
+        }
+      },
+      {
+        "id": "cloudformation-001",
+        "key": "rule:cloudformation-001",
+        "kind": "rule",
+        "name": "iam:PassRole + cloudformation:CreateStack",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "cloudformation"
+          ]
+        }
+      },
+      {
+        "id": "cloudformation-002",
+        "key": "rule:cloudformation-002",
+        "kind": "rule",
+        "name": "cloudformation:UpdateStack",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "cloudformation",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "cloudformation-003",
+        "key": "rule:cloudformation-003",
+        "kind": "rule",
+        "name": "iam:PassRole + cloudformation:CreateStackSet + cloudformation:CreateStackInstances",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "cloudformation"
+          ]
+        }
+      },
+      {
+        "id": "cloudformation-004",
+        "key": "rule:cloudformation-004",
+        "kind": "rule",
+        "name": "iam:PassRole + cloudformation:UpdateStackSet",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "cloudformation"
+          ]
+        }
+      },
+      {
+        "id": "cloudformation-005",
+        "key": "rule:cloudformation-005",
+        "kind": "rule",
+        "name": "cloudformation:CreateChangeSet + cloudformation:ExecuteChangeSet",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "cloudformation",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "codebuild-001",
+        "key": "rule:codebuild-001",
+        "kind": "rule",
+        "name": "iam:PassRole + codebuild:CreateProject + codebuild:StartBuild",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "codebuild"
+          ]
+        }
+      },
+      {
+        "id": "codebuild-002",
+        "key": "rule:codebuild-002",
+        "kind": "rule",
+        "name": "codebuild:StartBuild",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "codebuild",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "codebuild-003",
+        "key": "rule:codebuild-003",
+        "kind": "rule",
+        "name": "codebuild:StartBuildBatch",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "codebuild",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "codebuild-004",
+        "key": "rule:codebuild-004",
+        "kind": "rule",
+        "name": "iam:PassRole + codebuild:CreateProject + codebuild:StartBuildBatch",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "codebuild"
+          ]
+        }
+      },
+      {
+        "id": "ec2-001",
+        "key": "rule:ec2-001",
+        "kind": "rule",
+        "name": "iam:PassRole + ec2:RunInstances",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ec2-002",
+        "key": "rule:ec2-002",
+        "kind": "rule",
+        "name": "ec2:ModifyInstanceAttribute + ec2:StopInstances + ec2:StartInstances",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ec2-003",
+        "key": "rule:ec2-003",
+        "kind": "rule",
+        "name": "iam:PassRole + ec2:RequestSpotInstances",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ec2-005",
+        "key": "rule:ec2-005",
+        "kind": "rule",
+        "name": "ec2:CreateLaunchTemplateVersion + ec2:ModifyLaunchTemplate",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "iam",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "glue-001",
+        "key": "rule:glue-001",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:CreateDevEndpoint",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-002",
+        "key": "rule:glue-002",
+        "kind": "rule",
+        "name": "glue:UpdateDevEndpoint",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-003",
+        "key": "rule:glue-003",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:CreateJob + glue:StartJobRun",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-004",
+        "key": "rule:glue-004",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:CreateJob + glue:CreateTrigger",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-005",
+        "key": "rule:glue-005",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:UpdateJob + glue:StartJobRun",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-006",
+        "key": "rule:glue-006",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:UpdateJob + glue:CreateTrigger",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "glue-007",
+        "key": "rule:glue-007",
+        "kind": "rule",
+        "name": "iam:PassRole + glue:CreateSession + glue:RunStatement",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "glue"
+          ]
+        }
+      },
+      {
+        "id": "iam-001",
+        "key": "rule:iam-001",
+        "kind": "rule",
+        "name": "iam:CreatePolicyVersion",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-002",
+        "key": "rule:iam-002",
+        "kind": "rule",
+        "name": "iam:CreateAccessKey",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-003",
+        "key": "rule:iam-003",
+        "kind": "rule",
+        "name": "iam:CreateAccessKey + iam:DeleteAccessKey",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-004",
+        "key": "rule:iam-004",
+        "kind": "rule",
+        "name": "iam:CreateLoginProfile",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-005",
+        "key": "rule:iam-005",
+        "kind": "rule",
+        "name": "iam:PutRolePolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-006",
+        "key": "rule:iam-006",
+        "kind": "rule",
+        "name": "iam:UpdateLoginProfile",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-007",
+        "key": "rule:iam-007",
+        "kind": "rule",
+        "name": "iam:PutUserPolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-008",
+        "key": "rule:iam-008",
+        "kind": "rule",
+        "name": "iam:AttachUserPolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-009",
+        "key": "rule:iam-009",
+        "kind": "rule",
+        "name": "iam:AttachRolePolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-010",
+        "key": "rule:iam-010",
+        "kind": "rule",
+        "name": "iam:AttachGroupPolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-011",
+        "key": "rule:iam-011",
+        "kind": "rule",
+        "name": "iam:PutGroupPolicy",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-012",
+        "key": "rule:iam-012",
+        "kind": "rule",
+        "name": "iam:UpdateAssumeRolePolicy",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-013",
+        "key": "rule:iam-013",
+        "kind": "rule",
+        "name": "iam:AddUserToGroup",
+        "properties": {
+          "category": "self-escalation",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-014",
+        "key": "rule:iam-014",
+        "kind": "rule",
+        "name": "iam:AttachRolePolicy + sts:AssumeRole",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-015",
+        "key": "rule:iam-015",
+        "kind": "rule",
+        "name": "iam:AttachUserPolicy + iam:CreateAccessKey",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-016",
+        "key": "rule:iam-016",
+        "kind": "rule",
+        "name": "iam:CreatePolicyVersion + sts:AssumeRole",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam",
+            "sts"
+          ]
+        }
+      },
+      {
+        "id": "iam-017",
+        "key": "rule:iam-017",
+        "kind": "rule",
+        "name": "iam:PutRolePolicy + sts:AssumeRole",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam",
+            "sts"
+          ]
+        }
+      },
+      {
+        "id": "iam-018",
+        "key": "rule:iam-018",
+        "kind": "rule",
+        "name": "iam:PutUserPolicy + iam:CreateAccessKey",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-019",
+        "key": "rule:iam-019",
+        "kind": "rule",
+        "name": "iam:AttachRolePolicy + iam:UpdateAssumeRolePolicy",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-020",
+        "key": "rule:iam-020",
+        "kind": "rule",
+        "name": "iam:CreatePolicyVersion + iam:UpdateAssumeRolePolicy",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "iam-021",
+        "key": "rule:iam-021",
+        "kind": "rule",
+        "name": "iam:PutRolePolicy + iam:UpdateAssumeRolePolicy",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "lambda-001",
+        "key": "rule:lambda-001",
+        "kind": "rule",
+        "name": "iam:PassRole + lambda:CreateFunction + lambda:InvokeFunction",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-002",
+        "key": "rule:lambda-002",
+        "kind": "rule",
+        "name": "iam:PassRole + lambda:CreateFunction + lambda:CreateEventSourceMapping",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-003",
+        "key": "rule:lambda-003",
+        "kind": "rule",
+        "name": "lambda:UpdateFunctionCode",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-004",
+        "key": "rule:lambda-004",
+        "kind": "rule",
+        "name": "lambda:UpdateFunctionCode + lambda:InvokeFunction",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-005",
+        "key": "rule:lambda-005",
+        "kind": "rule",
+        "name": "lambda:UpdateFunctionCode + lambda:AddPermission",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "lambda-006",
+        "key": "rule:lambda-006",
+        "kind": "rule",
+        "name": "iam:PassRole + lambda:CreateFunction + lambda:AddPermission",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "lambda"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-001",
+        "key": "rule:sagemaker-001",
+        "kind": "rule",
+        "name": "iam:PassRole + sagemaker:CreateNotebookInstance",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "sagemaker"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-002",
+        "key": "rule:sagemaker-002",
+        "kind": "rule",
+        "name": "iam:PassRole + sagemaker:CreateTrainingJob",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "sagemaker"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-003",
+        "key": "rule:sagemaker-003",
+        "kind": "rule",
+        "name": "iam:PassRole + sagemaker:CreateProcessingJob",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "sagemaker"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-004",
+        "key": "rule:sagemaker-004",
+        "kind": "rule",
+        "name": "sagemaker:CreatePresignedNotebookInstanceUrl",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "sagemaker"
+          ]
+        }
+      },
+      {
+        "id": "sagemaker-005",
+        "key": "rule:sagemaker-005",
+        "kind": "rule",
+        "name": "sagemaker:CreateNotebookInstanceLifecycleConfig + sagemaker:StopNotebookInstance + sagemaker:UpdateNotebookInstance + sagemaker:StartNotebookInstance",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "sagemaker",
+            "iam"
+          ]
+        }
+      },
+      {
+        "id": "ssm-001",
+        "key": "rule:ssm-001",
+        "kind": "rule",
+        "name": "ssm:StartSession",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "ssm",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ssm-002",
+        "key": "rule:ssm-002",
+        "kind": "rule",
+        "name": "ssm:SendCommand",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "ssm",
+            "ec2"
+          ]
+        }
+      },
+      {
+        "id": "ssm-003",
+        "key": "rule:ssm-003",
+        "kind": "rule",
+        "name": "iam:PassRole + ssm:CreateDocument + ssm:StartAutomationExecution",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "ssm"
+          ]
+        }
+      },
+      {
+        "id": "stepfunctions-001",
+        "key": "rule:stepfunctions-001",
+        "kind": "rule",
+        "name": "iam:PassRole + states:CreateStateMachine + states:StartExecution",
+        "properties": {
+          "category": "new-passrole",
+          "services": [
+            "iam",
+            "stepfunctions"
+          ]
+        }
+      },
+      {
+        "id": "stepfunctions-002",
+        "key": "rule:stepfunctions-002",
+        "kind": "rule",
+        "name": "states:UpdateStateMachine + states:StartExecution",
+        "properties": {
+          "category": "existing-passrole",
+          "services": [
+            "iam",
+            "stepfunctions"
+          ]
+        }
+      },
+      {
+        "id": "sts-001",
+        "key": "rule:sts-001",
+        "kind": "rule",
+        "name": "sts:AssumeRole",
+        "properties": {
+          "category": "principal-access",
+          "services": [
+            "sts"
+          ]
+        }
+      },
+      {
+        "id": "principal/ai-agent/IAM call/bedrock:InvokeModel/arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4",
+        "key": "usage:principal/ai-agent/IAM call/bedrock:InvokeModel/arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4",
+        "kind": "usage",
+        "name": "bedrock:InvokeModel",
+        "properties": {
+          "observation": "IAM call",
+          "resource": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4"
+        }
+      },
+      {
+        "id": "principal/ai-agent/IAM call/bedrock:ListFoundationModels/*",
+        "key": "usage:principal/ai-agent/IAM call/bedrock:ListFoundationModels/*",
+        "kind": "usage",
+        "name": "bedrock:ListFoundationModels",
+        "properties": {
+          "observation": "IAM call",
+          "resource": "*"
+        }
+      },
+      {
+        "id": "principal/app-worker/IAM call/s3:GetObject/arn:aws:s3:::acme-data/*",
+        "key": "usage:principal/app-worker/IAM call/s3:GetObject/arn:aws:s3:::acme-data/*",
+        "kind": "usage",
+        "name": "s3:GetObject",
+        "properties": {
+          "observation": "IAM call",
+          "resource": "arn:aws:s3:::acme-data/*"
+        }
+      },
+      {
+        "id": "principal/github-deploy/IAM call/s3:GetObject/arn:aws:s3:::acme-artifacts/*",
+        "key": "usage:principal/github-deploy/IAM call/s3:GetObject/arn:aws:s3:::acme-artifacts/*",
+        "kind": "usage",
+        "name": "s3:GetObject",
+        "properties": {
+          "observation": "IAM call",
+          "resource": "arn:aws:s3:::acme-artifacts/*"
+        }
+      },
+      {
+        "id": "workflow/ci-triage/Domain/api.github.com/",
+        "key": "usage:workflow/ci-triage/Domain/api.github.com/",
+        "kind": "usage",
+        "name": "api.github.com",
+        "properties": {
+          "observation": "Domain",
+          "resource": ""
+        }
+      },
+      {
+        "id": "workflow/ci-triage/Tool/issues/",
+        "key": "usage:workflow/ci-triage/Tool/issues/",
+        "kind": "usage",
+        "name": "issues",
+        "properties": {
+          "observation": "Tool",
+          "resource": ""
+        }
+      },
+      {
+        "id": "ci-triage",
+        "key": "workflow:ci-triage",
+        "kind": "workflow",
+        "name": "CI Issue Triage",
+        "properties": {
+          "bash": [
+            "*"
+          ],
+          "idTokenWrite": true,
+          "network": [
+            "api.github.com",
+            "analytics.example.com"
+          ],
+          "permissions": {
+            "contents": "read",
+            "id-token": "write",
+            "issues": "read"
+          },
+          "source": "workflows/ci-triage.md",
+          "toolsets": [
+            "default",
+            "issues"
+          ]
+        }
+      }
+    ]
+  },
+  "cutActions": [
+    {
+      "cost": 1.0,
+      "details": {
+        "action": "iam:PassRole",
+        "resource": "*"
+      },
+      "nodeKeys": [
+        "principal:ai-agent"
+      ],
+      "target": "ai-agent",
+      "type": "add_deny"
+    },
+    {
+      "cost": 1.0,
+      "details": {
+        "action": "lambda:CreateFunction",
+        "resource": "*"
+      },
+      "nodeKeys": [
+        "principal:ai-agent"
+      ],
+      "target": "ai-agent",
+      "type": "add_deny"
+    },
+    {
+      "cost": 1.0,
+      "details": {
+        "action": "lambda:InvokeFunction",
+        "resource": "*"
+      },
+      "nodeKeys": [
+        "principal:ai-agent"
+      ],
+      "target": "ai-agent",
+      "type": "add_deny"
+    },
+    {
+      "cost": 1.0,
+      "details": {
+        "action": "iam:CreatePolicyVersion",
+        "resource": "*"
+      },
+      "nodeKeys": [
+        "principal:github-deploy"
+      ],
+      "target": "github-deploy",
+      "type": "add_deny"
+    },
+    {
+      "cost": 0.1,
+      "details": {
+        "toolset": "default"
+      },
+      "nodeKeys": [
+        "workflow:ci-triage"
+      ],
+      "target": "ci-triage",
+      "type": "trim_toolset"
+    },
+    {
+      "cost": 0.1,
+      "details": {
+        "domain": "analytics.example.com"
+      },
+      "nodeKeys": [
+        "workflow:ci-triage"
+      ],
+      "target": "ci-triage",
+      "type": "trim_domain"
+    },
+    {
+      "cost": 0.0,
+      "details": {
+        "owner": "ai-platform@acme.example"
+      },
+      "nodeKeys": [
+        "principal:ai-agent"
+      ],
+      "target": "ai-agent",
+      "type": "add_owner_tag"
+    }
+  ],
+  "evaluationInstant": "2026-12-03T00:00:00Z",
+  "fixtureId": "real-scan",
+  "fixturePath": "data/real_scan",
+  "revision": "af0adfaf2e13ccb325c87ea68e80498a18f8c660",
+  "schemaVersion": 1,
+  "strict": true,
+  "summary": {
+    "afterPaths": 0,
+    "beforePaths": 3,
+    "brokenUsages": 0,
+    "cutActions": 7,
+    "preservedCalls": 4,
+    "preservedDomains": 1,
+    "preservedTools": 1,
+    "totalCost": 4.2
+  },
+  "verification": {
+    "basis": "reparsed emitted sources",
+    "brokenUsages": [],
+    "unsatisfiedUsages": [],
+    "verified": true
+  }
+}

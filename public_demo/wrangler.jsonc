@@ -1,0 +1,6 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "leastcut-public-demo",
+  "compatibility_date": "2026-12-05",
+  "assets": { "directory": "./dist" }
+}

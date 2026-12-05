@@ -1,0 +1,275 @@
+---
+interface Trace {
+  id: string;
+  pre: number;
+  post: number;
+  calls: number;
+  paths: string[][];
+  usage: string[];
+}
+interface Props { traces: Trace[] }
+const { traces } = Astro.props;
+const [real, iam] = traces;
+const [deploy, workflow, agent] = [
+  real.paths.find(path => path[0] === 'github-deploy')!,
+  real.paths.find(path => path[0] === 'ci-triage')!,
+  real.paths.find(path => path[0] === 'ai-agent')!,
+];
+const oidcPath = 'M93 89 C151 89 182 125 254 125';
+const realEscalations = [
+  { path: 'M286 125 C382 125 428 87 526 87', cut: 'translate(309 124) rotate(85)', delay: 230 },
+  { path: 'M286 221 C379 221 432 205 526 205', cut: 'translate(309 220) rotate(88)', delay: 380 },
+];
+const shorten = (label: string, limit = 24) => label.length > limit ? `${label.slice(0, limit - 1)}…` : label;
+---
+<figure id="hero-trace" class="trace-panel" data-stage="before">
+  <div class="trace-bar">
+    <label class="fixture-picker">Dataset
+      <select data-fixture-select aria-label="Hero dataset">
+        <option value="real-scan">Real Scan</option>
+        <option value="iam-vulnerable">IAM-Vulnerable</option>
+      </select>
+    </label>
+    {traces.map(trace => (
+      <div class="trace-counter" data-trace-fixture={trace.id} hidden={trace !== real}>
+        <span>Modeled paths</span>
+        <span class="counter-window" aria-hidden="true">
+          <span class="counter-track"><span>{trace.pre}</span><span>{trace.post}</span></span>
+        </span>
+        <span class="sr-only">{trace.pre} before cut, {trace.post} after cut</span>
+      </div>
+    ))}
+  </div>
+  <div class="trace-scroll" tabindex="0" role="region" aria-label="Scrollable attack trace">
+    <svg data-trace-fixture="real-scan" class="trace-svg" viewBox="0 0 610 292" role="img" aria-labelledby="real-trace-title real-trace-desc">
+      <title id="real-trace-title">Real Scan modeled paths</title>
+      <desc id="real-trace-desc">ci-triage connects to github-deploy through candidate OIDC trust. github-deploy and ai-agent reach separate IAM rules. The strict cut blocks the two rule links and preserves candidate trust and observed calls.</desc>
+      <path class="trace-guide" d="M75 51V261M270 51V261M547 51V261" />
+      <text class="trace-lane" x="75" y="34">Workflow</text>
+      <text class="trace-lane" x="270" y="34">IAM role</text>
+      <text class="trace-lane" x="547" y="34">Rule</text>
+      <path class="trace-trust-base" d={oidcPath} marker-end="url(#hero-trust-arrow)" />
+      <path class="trace-motion trace-trust" pathLength="1" d={oidcPath} style="--delay: 0ms" />
+      <text class="trace-edge-text trust-ink" x="164" y="82">Candidate OIDC</text>
+      {realEscalations.map(({path, cut, delay}) => (
+        <>
+          <path class="trace-removed" d={path} marker-end="url(#hero-removed-end)" />
+          <path class="trace-motion trace-escalation" pathLength="1" d={path} style={`--delay:${delay}ms`} />
+          <path class="trace-end" d={path} style={`--delay:${delay}ms`} marker-end="url(#hero-path-arrow)" />
+          <path class="trace-cut" transform={cut} d="M-5-6 3 6M0-6 8 6" />
+        </>
+      ))}
+      <path class="trace-usage" d="M284 134 C317 155 343 153 377 153" marker-end="url(#hero-usage-end)" />
+      <path class="trace-usage" d="M282 231 C317 271 343 268 377 268" marker-end="url(#hero-usage-end)" />
+      <text class="trace-edge-text usage-ink" x="452" y="157">{real.usage.find(label => label === 's3:GetObject')}</text>
+      <text class="trace-edge-text usage-ink" x="452" y="272">{real.usage.find(label => label === 'bedrock:InvokeModel')}</text>
+      <polygon class="trace-workflow" points="64,73 86,73 95,89 86,105 64,105 55,89" />
+      <text class="trace-node-text" x="75" y="125">{workflow[0]}</text>
+      <circle class="trace-role" cx="270" cy="125" r="16" />
+      <circle class="trace-role" cx="270" cy="221" r="16" />
+      <text class="trace-node-text" x="270" y="160">{deploy[0]}</text>
+      <text class="trace-node-text" x="270" y="256">{agent[0]}</text>
+      <polygon class="trace-rule" points="547,66 568,87 547,108 526,87" />
+      <polygon class="trace-rule" points="547,184 568,205 547,226 526,205" />
+      <text class="trace-node-text" x="547" y="129">{deploy.at(-1)}</text>
+      <text class="trace-node-text" x="547" y="247">{agent.at(-1)}</text>
+      <defs>
+        <marker id="hero-path-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 7 3.5 0 7Z" fill="var(--crimson)" /></marker>
+        <marker id="hero-trust-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 7 3.5 0 7" fill="none" stroke="var(--amber)" /></marker>
+        <marker id="hero-usage-end" markerWidth="8" markerHeight="8" refX="4" refY="4" markerUnits="userSpaceOnUse"><circle cx="4" cy="4" r="3" fill="var(--verdigris)" /></marker>
+        <marker id="hero-removed-end" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M6 0v8" stroke="var(--crimson)" /></marker>
+      </defs>
+    </svg>
+
+    <svg data-trace-fixture="iam-vulnerable" class="trace-svg" viewBox="0 0 610 292" role="img" aria-labelledby="iam-trace-title iam-trace-desc" hidden>
+      <title id="iam-trace-title">Selected paths from IAM-Vulnerable</title>
+      <desc id="iam-trace-desc">{iam.paths.map(path => path.join(' → ')).join('. ')}</desc>
+      <path class="trace-guide" d="M116 50V255M536 50V255" />
+      <text class="trace-lane" x="116" y="34">IAM principal</text>
+      <text class="trace-lane" x="536" y="34">Rule</text>
+      {iam.paths.map((path, row) => {
+        const y = 75 + row * 76;
+        const spacing = (536 - 116) / (path.length - 1);
+        return (
+          <>
+            {path.slice(1).map((_, index) => {
+              const start = 116 + index * spacing + 12;
+              const finishesAtRule = index === path.length - 2;
+              const end = 116 + (index + 1) * spacing - (finishesAtRule ? 16 : 12);
+              const d = `M${start} ${y} C${start + 45} ${y} ${end - 45} ${y} ${end} ${y}`;
+              return finishesAtRule ? (
+                <>
+                  <path class="trace-removed" d={d} />
+                  <path class="trace-motion trace-escalation" pathLength="1" d={d} style={`--delay:${row * 190}ms`} />
+                  <path class="trace-end" d={d} style={`--delay:${row * 190}ms`} marker-end="url(#iam-path-arrow)" />
+                  <path class="trace-cut" d="M-5-6 3 6M0-6 8 6" transform={`translate(${start+23} ${y}) rotate(90)`} />
+                </>
+              ) : <path class="trace-trust-base iam-hop" d={d} />;
+            })}
+            {path.map((label, index) => {
+              const x = 116 + index * spacing;
+              return (
+                <>
+                  {index === path.length - 1
+                    ? <polygon class="trace-rule" points={`${x},${y-16} ${x+16},${y} ${x},${y+16} ${x-16},${y}`} />
+                    : <circle class="trace-role" cx={x} cy={y} r="12" />}
+                  <text class="trace-node-text" x={x} y={y+34}>{shorten(label, path.length > 3 ? 15 : 24)}</text>
+                </>
+              );
+            })}
+          </>
+        );
+      })}
+      <text class="trace-edge-text usage-ink iam-usage" x="326" y="279">{iam.calls} preserved calls · {iam.usage.join(' / ')}</text>
+      <defs>
+        <marker id="iam-path-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 7 3.5 0 7Z" fill="var(--crimson)" /></marker>
+      </defs>
+    </svg>
+  </div>
+  <figcaption>
+    <div class="trace-legend" data-trace-fixture="real-scan">
+      <span class="edge-key oidc">Candidate trust</span>
+      <span class="edge-key escalates">Escalation</span>
+      <span class="edge-key usage">Preserved usage</span>
+    </div>
+    <div class="trace-legend" data-trace-fixture="iam-vulnerable" hidden>
+      <span>Selected paths</span>
+      <span class="edge-key escalates">Escalation</span>
+      <span class="edge-key usage">Preserved usage</span>
+    </div>
+    <div class="trace-controls">
+      <button class="primary" type="button" data-cut>Strict Cut</button>
+      <button type="button" data-replay><span aria-hidden="true">↻</span> Replay</button>
+      <label class="loop-toggle"><input type="checkbox" data-loop /> Loop</label>
+    </div>
+  </figcaption>
+  <p class="sr-only" role="status" data-trace-status></p>
+</figure>
+
+<script>
+  import { connectFixturePicker } from '../scripts/explorer';
+  const trace = document.querySelector<HTMLElement>('#hero-trace')!;
+  const scenes = [...trace.querySelectorAll<HTMLElement | SVGElement>('[data-trace-fixture]')];
+  const marks = [...trace.querySelectorAll<SVGPathElement>('.trace-escalation')];
+  const cut = trace.querySelector<HTMLButtonElement>('[data-cut]')!;
+  const loop = trace.querySelector<HTMLInputElement>('[data-loop]')!;
+  const status = trace.querySelector<HTMLElement>('[data-trace-status]')!;
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  type Stage = 'before' | 'drawing' | 'hold' | 'severing' | 'after';
+  let stage: Stage = 'before';
+  let visible = false;
+  let timer: number | undefined;
+  let started = 0;
+  let pending: { duration: number; next: () => void } | undefined;
+
+  function show(next: Stage) {
+    stage = next;
+    trace.dataset.stage = next;
+    if (next === 'after' && visible) {
+      const count = trace.querySelector('.trace-counter:not([hidden]) .counter-track span:last-child');
+      status.textContent = `${count?.textContent} modeled paths after the strict cut.`;
+    }
+  }
+
+  function pause() {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    timer = undefined;
+    if (pending) pending.duration = Math.max(0, pending.duration - (performance.now() - started));
+  }
+
+  function advance() {
+    if (!visible || !pending || timer !== undefined) return;
+    started = performance.now();
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      const next = pending?.next;
+      pending = undefined;
+      next?.();
+    }, pending.duration);
+  }
+
+  function schedule(duration: number, next: () => void) {
+    pause();
+    pending = { duration, next };
+    advance();
+  }
+
+  function finish() {
+    show('after');
+    if (loop.checked && !motion.matches) schedule(1200, replay);
+  }
+
+  function sever() {
+    if (stage === 'after' || stage === 'severing') return;
+    for (const mark of marks) {
+      mark.style.setProperty('--cut-from', stage === 'drawing' ? getComputedStyle(mark).strokeDashoffset : '0');
+    }
+    if (motion.matches) finish();
+    else {
+      show('severing');
+      schedule(320, finish);
+    }
+  }
+
+  function reset() {
+    pause();
+    pending = undefined;
+    status.textContent = '';
+    show('before');
+  }
+
+  function replay() {
+    reset();
+    if (motion.matches) return;
+    // Replay restarts the CSS keyframes even when the previous run was drawing.
+    trace.getBoundingClientRect();
+    show('drawing');
+    schedule(900, () => {
+      show('hold');
+      schedule(1200, sever);
+    });
+  }
+
+  function updateMotion() {
+    loop.disabled = motion.matches;
+    if (motion.matches) {
+      loop.checked = false;
+      reset();
+    } else if (visible) replay();
+  }
+
+  cut.addEventListener('click', sever);
+  trace.querySelector('[data-replay]')?.addEventListener('click', replay);
+  loop.addEventListener('change', () => {
+    if (stage !== 'after') return;
+    if (loop.checked) replay();
+    else {
+      pause();
+      pending = undefined;
+    }
+  });
+  connectFixturePicker(trace.querySelector('select')!, id => {
+    for (const scene of scenes) scene.toggleAttribute('hidden', scene.dataset.traceFixture !== id);
+    if (visible) replay();
+    else reset();
+  });
+  updateMotion();
+  motion.addEventListener('change', updateMotion);
+
+  let inViewport = false;
+  function updateVisibility() {
+    visible = inViewport && !document.hidden;
+    trace.toggleAttribute('data-paused', !visible);
+    if (!visible) pause();
+    else if (stage === 'before' && !motion.matches) replay();
+    else advance();
+  }
+
+  const visibility = new IntersectionObserver(([entry]) => {
+    inViewport = entry.isIntersecting;
+    updateVisibility();
+  }, { threshold: 0.15 });
+  visibility.observe(trace);
+  document.addEventListener('visibilitychange', updateVisibility);
+</script>

@@ -1,0 +1,89 @@
+---
+interface Props { source: string }
+const { source } = Astro.props;
+const options = [
+  {
+    id: 'action', title: 'GitHub PR Action', link: 'PR workflow', path: 'examples/leastcut-pr.yml',
+    commands: [{
+      tool: 'curl',
+      instruction: 'From the target repository, add the PR workflow. It writes `.github/workflows/leastcut-pr.yml`.',
+      command: 'mkdir -p .github/workflows && curl -fsSL https://raw.githubusercontent.com/Shivam007kumar/LeastCut/main/examples/leastcut-pr.yml -o .github/workflows/leastcut-pr.yml',
+    }],
+  },
+  {
+    id: 'python', title: 'Python', link: 'Package metadata', path: 'pyproject.toml',
+    commands: [{
+      tool: 'pip',
+      instruction: 'In an active Python 3.11–3.13 environment with Git installed, install LeastCut with the local explorer.',
+      command: "python -m pip install 'leastcut[web] @ git+https://github.com/Shivam007kumar/LeastCut.git'",
+    }],
+  },
+  {
+    id: 'docker', title: 'Docker', link: 'Docker instructions', path: 'GUIDE.md',
+    commands: [
+      { tool: 'Docker build', instruction: 'From the LeastCut checkout, build the local image.', command: 'docker build -t leastcut .' },
+      { tool: 'Docker scan', instruction: 'From the repository you want to inspect, run the scan.', command: 'docker run --rm -v "$PWD:/work" leastcut scan /work' },
+    ],
+  },
+];
+---
+<section id="quickstart" class="quickstart-band" aria-labelledby="quickstart-title">
+  <div class="page-width section-grid">
+    <h2 id="quickstart-title">Quickstart</h2>
+    <div id="quickstart-controls" class="min-zero">
+      <div class="tabs" role="tablist" aria-label="Installation method">
+        {options.map(({id, title}, index) => (
+          <button type="button" role="tab" id={`quick-tab-${id}`} aria-controls={`quick-${id}`}
+            aria-selected={index === 0 ? 'true' : 'false'} tabindex={index === 0 ? 0 : -1}>{title}</button>
+        ))}
+      </div>
+      {options.map(({id, commands, link, path}, index) => (
+        <div id={`quick-${id}`} role="tabpanel" aria-labelledby={`quick-tab-${id}`} tabindex="0" hidden={index !== 0}>
+          {commands.map(({tool, instruction, command}, commandIndex) => (
+            <div class="command">
+              <p><strong>{tool}</strong><span>{instruction.split('`').map((part, index) => index % 2 ? <code>{part}</code> : part)}</span></p>
+              <div class="command-line">
+                <pre tabindex="0" aria-label={`${tool} command`}><code id={`command-${id}-${commandIndex}`}>{command}</code></pre>
+                <button type="button" class="copy" data-copy={`command-${id}-${commandIndex}`} aria-label={`Copy ${tool} command`}>Copy</button>
+              </div>
+            </div>
+          ))}
+          <a class="quick-reference" href={`${source}/${path}`}>{link} <span aria-hidden="true">↗</span></a>
+        </div>
+      ))}
+      <p class="sr-only" role="status" id="copy-status"></p>
+    </div>
+  </div>
+</section>
+
+<script>
+  import { wireTabs } from '../scripts/explorer';
+  const quickstart = document.querySelector<HTMLElement>('#quickstart-controls')!;
+  const status = document.querySelector<HTMLElement>('#copy-status')!;
+  wireTabs(quickstart.querySelector<HTMLElement>('[role=tablist]')!);
+  let reset: number | undefined;
+  let previous: HTMLButtonElement | undefined;
+
+  for (const button of quickstart.querySelectorAll<HTMLButtonElement>('[data-copy]')) {
+    button.addEventListener('click', async () => {
+      const command = document.getElementById(button.dataset.copy!)!;
+      if (previous) previous.textContent = 'Copy';
+      clearTimeout(reset);
+      status.textContent = '';
+      try {
+        await navigator.clipboard.writeText(command.textContent ?? '');
+        button.textContent = status.textContent = 'Copied';
+        previous = button;
+        reset = window.setTimeout(() => { button.textContent = 'Copy'; }, 1600);
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(command);
+        command.parentElement?.focus();
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        status.textContent = 'Command selected. Copy it using your keyboard or menu.';
+      }
+    });
+  }
+</script>

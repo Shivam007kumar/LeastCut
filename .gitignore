@@ -15,3 +15,6 @@ data/leastcut.rl-shm
 *.rl-shm
 SKILL.md
 /.agents
+/public_demo/node_modules/
+/public_demo/dist/
+/public_demo/.astro/

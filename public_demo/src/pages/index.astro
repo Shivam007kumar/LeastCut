@@ -1,0 +1,156 @@
+---
+import '@fontsource/barlow-semi-condensed/latin-400.css';
+import '@fontsource/barlow-semi-condensed/latin-600.css';
+import '@fontsource/ibm-plex-mono/latin-400.css';
+import '../styles/site.css';
+import HeroTrace from '../components/HeroTrace.astro';
+import Quickstart from '../components/Quickstart.astro';
+import Pipeline from '../components/Pipeline.astro';
+import GraphExplorer from '../components/GraphExplorer.astro';
+import real from '../../public/demo/real-scan/graph.json';
+import iam from '../../public/demo/iam-vulnerable/graph.json';
+
+const repo = 'https://github.com/Shivam007kumar/LeastCut';
+if (real.revision !== iam.revision || !/^[0-9a-f]{40}$/.test(real.revision)) {
+  throw new Error('Demo snapshots must share a full Git revision');
+}
+const source = `${repo}/blob/${real.revision}`;
+const guide = `${source}/GUIDE.md`;
+const fixtureResults = `${source}/benchmarks/RESULTS.md`;
+const publicResults = `${source}/benchmarks/PUBLIC_RESULTS.md`;
+
+function traceData(graph: typeof real, selectedPaths = graph.before.attackPaths) {
+  const nodes = new Map(graph.before.nodes.map(node => [node.key, node.id]));
+  return {
+    id: graph.fixtureId,
+    pre: graph.summary.beforePaths,
+    post: graph.summary.afterPaths,
+    calls: graph.summary.preservedCalls,
+    paths: selectedPaths.map(path => [...path.pathNodes, path.target].map(key => nodes.get(key)!)),
+    usage: [...new Set(graph.after.edges.filter(edge => edge.kind === 'usage').map(edge => edge.label))],
+  };
+}
+
+const examples = iam.before.attackPaths.filter((path, index, ordered) =>
+  index === 0 || path.source !== ordered[index - 1].source
+).slice(0, 3);
+const traces = [traceData(real), traceData(iam, examples)];
+
+const uses = [
+  ['Trace agentic CI through OIDC', 'Follow a `gh-aw` workflow with `id-token: write` to a trusting AWS role. Inspect the escalation rule it can reach and check the workflow’s repository and ref.'],
+  ['Review Terraform IAM before merge', 'Supply resolved infrastructure with `--plan-json` and matching Terraform source with `--tf-dir`. Review the `--strict` cut in your pull request.'],
+  ['Give Bedrock spend an owner', 'Find principals allowed to use Bedrock or AgentCore that lack an email-format `owner` tag. Review the proposed owner for spend attribution.'],
+  ['Triage repositories in bulk', 'Use `bulk-scan` to compare findings and parse errors across projects. Open the JSON results to choose which repository to review first.'],
+];
+
+const scale = [
+  ['310 → 0', 'modeled paths', 'IAM-Vulnerable strict cut. All 22 baseline-allowed synthetic calls preserved.', 'Fixture results', fixtureResults],
+  ['375', 'gh-aw workflows', 'Matching lock files yielded 2,781 compiled jobs.', 'Public corpus', `${publicResults}#a-github-gh-aw-production-workflow-corpus`],
+  ['92', 'CloudGoat principals', 'Static Terraform parsing found 81 pre-cut paths.', 'CloudGoat run', `${publicResults}#cloudgoat`],
+  ['5,000', 'generated roles', '2,297 → 0 in 140.830s total wall time. The stress run counted pre-cut principal/rule pairs and remaining paths, with zero usage observations.', 'Stress run', `${publicResults}#c-5000-principal-managed-policy-stress`],
+  ['225', 'tests passed', 'Repository test suite.', 'Recorded test result', `${source}/README.md`],
+];
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Trace modeled CI-to-AWS escalation paths, inspect a strict LeastCut patch, and check the usage it preserves." />
+    <meta name="theme-color" content="#F0EDE8" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%231C1917'/%3E%3Cpath d='M5 16h8m6 0h8m-8-7-6 14' stroke='%23FAF9F6' stroke-width='2'/%3E%3C/svg%3E" />
+    <title>LeastCut | Cut the escalation path from CI to AWS</title>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="page-width header-inner">
+        <a class="wordmark" href="#top">
+          <svg viewBox="0 0 28 28" width="28" height="28" aria-hidden="true">
+            <rect width="28" height="28" rx="3" fill="currentColor" />
+            <path d="M5 14h6m6 0h6m-6-6-6 12" stroke="var(--surface)" stroke-width="1.7" />
+          </svg>
+          LeastCut
+        </a>
+        <nav aria-label="Main navigation">
+          <a href="#quickstart">Quickstart</a>
+          <a href="#explorer">Explorer</a>
+          <a href="#benchmarks">Benchmarks</a>
+          <a href={repo}>GitHub <span aria-hidden="true">↗</span></a>
+        </nav>
+      </div>
+    </header>
+    <main id="main">
+      <section id="top" class="page-width hero">
+        <div class="hero-copy">
+          <h1>Cut the escalation path from CI to AWS.</h1>
+          <p>Trace a GitHub agentic workflow through OIDC into AWS IAM. Review the source patch and check that your recorded calls, tools and network domains still work.</p>
+          <div class="hero-actions">
+            <a class="button primary" href="#explorer">Explore the live demo <span aria-hidden="true">↓</span></a>
+            <a class="button" href={repo}>View on GitHub <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+        <HeroTrace traces={traces} />
+      </section>
+
+      <Quickstart {source} />
+
+      <section class="page-width section-grid" aria-labelledby="uses-title">
+        <h2 id="uses-title">Where to use LeastCut</h2>
+        <div class="use-grid">
+          {uses.map(([title, body]) => (
+            <article>
+              <h3>{title}</h3>
+              <p>{body.split('`').map((part, index) => index % 2 ? <code>{part}</code> : part)}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <Pipeline {guide} />
+      <GraphExplorer />
+
+      <section id="benchmarks" class="page-width scale-section" aria-labelledby="scale-title">
+        <h2 id="scale-title">Verified scale</h2>
+        <ul class="scale-strip">
+          {scale.map(([value, label, description, linkTitle, href]) => (
+            <li>
+              <strong>{value}</strong>
+              <h3>{label}</h3>
+              <p>{description}</p>
+              <a href={href}>{linkTitle} <span aria-hidden="true">↗</span></a>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="page-width">
+        <div class="footer-grid">
+          <section aria-labelledby="verification-title">
+            <h2 id="verification-title">What verification covers</h2>
+            <p>Preservation covers the observations you supply. OIDC paths are candidates. Confirm the workflow’s repository and ref against the trust policy. The model excludes organization SCPs, S3 and KMS resource policies, and live ABAC. Time conditions use the fixed instant <code>{real.evaluationInstant}</code>.</p>
+            <p>For modules, <code>for_each</code>, <code>count</code> and computed locals, supply a saved Terraform plan with <code>--plan-json</code>. Provide matching source for edits and regenerate the plan to verify them. The local explorer computes a non-strict preview that can propose new grants. This page replays strict fixture cuts. Use the CLI’s <code>--strict</code> mode and representative telemetry for a production review.</p>
+          </section>
+          <section aria-labelledby="comparison-title">
+            <h2 id="comparison-title">How LeastCut fits</h2>
+            <p><a href="https://github.com/nccgroup/PMapper">PMapper</a> maps reachability among AWS identities. <a href="https://github.com/salesforce/cloudsplaining">Cloudsplaining</a> prioritizes risks in IAM policies. <a href="https://github.com/prowler-cloud/prowler">Prowler</a> audits cloud posture and compliance. LeastCut proposes IAM and workflow source changes and checks them against supplied usage.</p>
+          </section>
+        </div>
+        <nav class="footer-links" aria-label="Resources">
+          <a href={guide}>Operator guide</a>
+          <a href={fixtureResults}>Fixture results</a>
+          <a href={publicResults}>Public benchmarks</a>
+          <a href={repo}>GitHub</a>
+          <a href="/demo/notices.txt">Notices</a>
+        </nav>
+        <nav class="license-links" aria-label="Upstream licenses">
+          <a href={`${source}/data/rules/pathfinding/LICENSE`}>Rule license</a>
+          <a href={`${source}/data/datasets/iam-vulnerable/LICENSE`}>IAM fixture license</a>
+          <a href={`${source}/data/datasets/ghaw-samples/LICENSE`}>gh-aw samples license</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

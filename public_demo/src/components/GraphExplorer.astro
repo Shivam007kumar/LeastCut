@@ -1,0 +1,90 @@
+---
+const layers = [
+  ['all', 'All'], ['cloud', 'Cloud IAM'], ['oidc', 'OIDC'], ['workflow', 'Workflows'], ['finops', 'FinOps'],
+];
+const tabs = [
+  ['overview', 'Overview'], ['inspector', 'Inspector'], ['patches', 'Patch diffs'], ['markdown', 'PR Markdown'],
+];
+const markers = [
+  ['escalates', 'M0 0 8 4 0 8Z'], ['oidc', 'M0 0 8 4 0 8'],
+  ['assumes', 'M0 0 8 4 0 8'], ['policy', 'M1 1h6v6H1Z'],
+  ['usage', 'M4 1a3 3 0 1 0 0 6 3 3 0 1 0 0-6'],
+  ['removed', 'M2 1 6 7M6 1 2 7'],
+];
+---
+<section id="explorer" class="page-width explorer-section" aria-labelledby="explorer-title">
+  <h2 id="explorer-title">Graph explorer</h2>
+  <p>Switch fixtures, inspect a role and read the patch that closed its modeled paths.</p>
+  <div class="explorer" id="graph-explorer">
+    <div class="explorer-toolbar">
+      <label class="fixture-picker">Dataset
+        <select data-fixture-select aria-label="Explorer dataset">
+          <option value="real-scan">Real Scan (3 → 0)</option>
+          <option value="iam-vulnerable">IAM-Vulnerable (310 → 0)</option>
+        </select>
+      </label>
+      <div class="state-control" role="group" aria-label="Graph state">
+        <button type="button" data-mode="before" aria-pressed="true">Before cut</button>
+        <button type="button" data-mode="after" aria-pressed="false">After cut</button>
+      </div>
+      <div class="layer-control" role="group" aria-label="Graph layer">
+        {layers.map(([value, label]) => <button type="button" data-layer={value} aria-pressed={value === 'all' ? 'true' : 'false'}>{label}</button>)}
+      </div>
+    </div>
+    <div class="explorer-results">
+      <div class="graph-panel">
+        <div class="graph-keys" aria-label="Graph legend">
+          <span class="edge-key escalates">Escalation</span>
+          <span class="edge-key oidc">Candidate OIDC</span>
+          <span class="edge-key usage">Observed usage</span>
+          <span class="edge-key removed">Severed</span>
+          <label class="rules-toggle" hidden><input type="checkbox" data-show-rules /> Show unconnected rules</label>
+        </div>
+        <p class="graph-message" data-graph-message>Loading fixture…</p>
+        <button class="graph-retry" type="button" data-graph-retry hidden>Retry</button>
+        <button class="graph-retry" type="button" data-show-all hidden>Show all layers.</button>
+        <div class="graph-scroll" tabindex="0" role="region" aria-label="Scrollable fixture graph">
+          <svg class="explorer-svg" role="group" aria-label="Fixture graph. Use arrow keys to move and Enter or Space to inspect." hidden>
+            <defs>
+              {markers.map(([name, d]) => (
+                <marker id={`graph-arrow-${name}`} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+                  <path class={`marker-${name}`} d={d} />
+                </marker>
+              ))}
+            </defs>
+            <g data-graph-drawing></g>
+          </svg>
+        </div>
+        <div class="graph-status" role="status" data-graph-status></div>
+      </div>
+      <aside class="explorer-rail" aria-label="Graph details and review">
+        <div class="tabs rail-tabs" role="tablist" aria-label="Explorer details">
+          {tabs.map(([id, label], index) => (
+            <button type="button" role="tab" id={`explorer-tab-${id}`} aria-controls={`explorer-${id}`}
+              aria-selected={index === 0 ? 'true' : 'false'} tabindex={index === 0 ? 0 : -1}>{label}</button>
+          ))}
+        </div>
+        <div class="rail-panel" role="tabpanel" id="explorer-overview" aria-labelledby="explorer-tab-overview" tabindex="0"></div>
+        <div class="rail-panel" role="tabpanel" id="explorer-inspector" aria-labelledby="explorer-tab-inspector" tabindex="0" hidden></div>
+        <div class="rail-panel" role="tabpanel" id="explorer-patches" aria-labelledby="explorer-tab-patches" tabindex="0" hidden>
+          <div data-patch-content hidden>
+            <label class="patch-picker">Source file <select data-patch-file></select></label>
+            <pre tabindex="0" aria-label="Unified patch diff"></pre>
+          </div>
+        </div>
+        <div class="rail-panel" role="tabpanel" id="explorer-markdown" aria-labelledby="explorer-tab-markdown" tabindex="0" hidden>
+          <pre data-markdown-content tabindex="0" aria-label="Raw generated PR Markdown" hidden></pre>
+        </div>
+        <div class="review-status">
+          <p data-review-loading role="status" hidden>Loading review…</p>
+          <p data-review-error role="status" hidden>Couldn’t load this fixture. <button type="button">Retry</button></p>
+        </div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<script>
+  import { initializeExplorer } from '../scripts/explorer';
+  initializeExplorer(document.querySelector<HTMLElement>('#graph-explorer')!);
+</script>

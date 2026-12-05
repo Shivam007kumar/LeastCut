@@ -1,0 +1,101 @@
+---
+interface Props { guide: string }
+const { guide } = Astro.props;
+const steps = [
+  ['Discover', 'Read Terraform, IAM exports and workflow definitions.'],
+  ['Trace', 'Follow trust and permissions to an escalation rule.'],
+  ['Strict Cut', 'Propose targeted denies and trim unused workflow access.'],
+  ['Verify', 'Recheck paths and replay the supplied usage.'],
+  ['PR Review', 'Inspect the patch and the review in the Actions job summary.'],
+];
+---
+<section class="page-width pipeline-section" aria-labelledby="pipeline-title">
+  <h2 id="pipeline-title">From scan to PR</h2>
+  <div class="pipeline-grid">
+    <ol class="pipeline-steps">
+      {steps.map(([name, caption], index) => (
+        <li>
+          <span class="pipeline-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+          <div><h3>{name}</h3><p>{caption}</p></div>
+        </li>
+      ))}
+    </ol>
+    <div class="pipeline-output" id="pipeline-output">
+      <div class="panel-bar">
+        <strong>Real Scan</strong>
+        <div class="tabs" role="tablist" aria-label="Real Scan output">
+          <button type="button" role="tab" id="pipeline-terminal-tab" aria-selected="true" aria-controls="pipeline-terminal">Terminal</button>
+          <button type="button" role="tab" id="pipeline-review-tab" aria-selected="false" tabindex="-1" aria-controls="pipeline-review">review.md</button>
+        </div>
+      </div>
+      <div class="output-scroll" id="pipeline-terminal" role="tabpanel" aria-labelledby="pipeline-terminal-tab" tabindex="0">
+        <pre aria-label="Strict cut CLI output">Loading Real Scan…</pre>
+      </div>
+      <div class="output-scroll" id="pipeline-review" role="tabpanel" aria-labelledby="pipeline-review-tab" tabindex="0" hidden>
+        <pre aria-label="Generated Real Scan review">Loading Real Scan…</pre>
+      </div>
+      <p class="load-error" role="status" hidden>Couldn’t load this fixture. <button type="button">Retry</button></p>
+      <p class="pipeline-note">The workflow comments on eligible same-repository PRs. Fork and Dependabot PRs use the job summary. <a href={guide}>Operator guide <span aria-hidden="true">↗</span></a></p>
+    </div>
+  </div>
+</section>
+
+<script>
+  import { loadReview, wireTabs } from '../scripts/explorer';
+  const output = document.querySelector<HTMLElement>('#pipeline-output')!;
+  const terminal = output.querySelector<HTMLElement>('#pipeline-terminal pre')!;
+  const markdown = output.querySelector<HTMLElement>('#pipeline-review pre')!;
+  const error = output.querySelector<HTMLElement>('.load-error')!;
+  const panels = output.querySelectorAll<HTMLElement>('.output-scroll');
+  let ready = false;
+
+  async function showReview() {
+    if (ready) return;
+    terminal.textContent = markdown.textContent = 'Loading Real Scan…';
+    panels.forEach(panel => panel.setAttribute('aria-busy', 'true'));
+    error.hidden = true;
+    try {
+      const review = await loadReview('real-scan');
+      terminal.textContent = review.terminal ?? '';
+      markdown.textContent = review.prMarkdown;
+      ready = true;
+    } catch {
+      terminal.textContent = markdown.textContent = '';
+      error.hidden = false;
+    } finally {
+      panels.forEach(panel => panel.removeAttribute('aria-busy'));
+    }
+  }
+
+  wireTabs(output.querySelector<HTMLElement>('[role=tablist]')!, showReview);
+  error.querySelector('button')?.addEventListener('click', showReview);
+  const outputObserver = new IntersectionObserver(([entry]) => {
+    if (entry.isIntersecting) {
+      outputObserver.disconnect();
+      void showReview();
+    }
+  });
+  outputObserver.observe(output);
+
+  const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const steps = [...document.querySelectorAll<HTMLElement>('.pipeline-steps li')];
+  const stepObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) {
+        (entry.target as HTMLElement).dataset.reveal = 'visible';
+        stepObserver.unobserve(entry.target);
+      }
+    }
+  }, { threshold: 0.25 });
+  function setupReveals() {
+    stepObserver.disconnect();
+    for (const step of steps) {
+      if (motion.matches) step.dataset.reveal = 'visible';
+      if (step.dataset.reveal === 'visible') continue;
+      step.dataset.reveal = 'pending';
+      stepObserver.observe(step);
+    }
+  }
+  setupReveals();
+  motion.addEventListener('change', setupReveals);
+</script>
