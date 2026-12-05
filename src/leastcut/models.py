@@ -166,6 +166,7 @@ class LockJobSpec(BaseModel):
     # List of action references (uses: owner/action@sha or @ref).
     uses: list[str] = Field(default_factory=list)
     unpinned_actions: list[str] = Field(default_factory=list)
+    local_actions: list[str] = Field(default_factory=list)
     id_token_write: bool = False
     permissions: dict[str, str] = Field(default_factory=dict)
 

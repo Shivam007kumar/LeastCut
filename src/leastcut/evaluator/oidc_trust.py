@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from leastcut.evaluator.iam_eval import _eval_condition_block
 from leastcut.models import IAMPrincipal, OIDCRiskFinding, PolicyDocument
 
 # The GitHub OIDC issuer token for GitHub Actions
@@ -34,81 +35,6 @@ def _glob_match(pattern: str, value: str) -> bool:
     import fnmatch
 
     return fnmatch.fnmatchcase(value.lower(), pattern.lower())
-
-
-def _eval_condition_block(
-    conditions: dict[str, dict[str, Any]],
-    context: dict[str, Any],
-    now_iso: str | None = None,
-) -> bool:
-    """
-    Evaluate all condition operators. Returns True only when every condition passes.
-
-    Mirrors oracle._eval_condition_block; kept here so oidc_trust.py has no
-    runtime import of evaluator.iam_eval (avoids circular deps).
-    """
-    from datetime import UTC, datetime
-
-    def _parse_iso(ts: str) -> datetime:
-        ts = ts.rstrip("Z")
-        dt = datetime.fromisoformat(ts)
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-
-    for operator, key_vals in conditions.items():
-        for cond_key, expected_raw in key_vals.items():
-            expected_list: list[str] = (
-                [expected_raw] if isinstance(expected_raw, str) else list(expected_raw)
-            )
-            ctx_val = context.get(cond_key, "")
-            ctx_vals: list[str] = (
-                [ctx_val] if isinstance(ctx_val, str) else list(ctx_val)
-            )
-            op = operator.lower()
-
-            if op == "stringequals":
-                if not any(cv == ev for cv in ctx_vals for ev in expected_list):
-                    return False
-            elif op == "stringlike" or op == "arnlike":
-                if not any(
-                    _glob_match(ev, cv) for cv in ctx_vals for ev in expected_list
-                ):
-                    return False
-            elif op == "stringnotequals":
-                if any(cv == ev for cv in ctx_vals for ev in expected_list):
-                    return False
-            elif op == "dategreaterthan":
-                threshold = _parse_iso(expected_list[0])
-                raw = context.get(cond_key)
-                actual = (
-                    _parse_iso(raw if isinstance(raw, str) else raw[0])
-                    if raw is not None
-                    else _parse_iso(now_iso)
-                    if now_iso
-                    else None
-                )
-                if actual is None or not (actual > threshold):
-                    return False
-            elif op == "datelessthan":
-                threshold = _parse_iso(expected_list[0])
-                raw = context.get(cond_key)
-                actual = (
-                    _parse_iso(raw if isinstance(raw, str) else raw[0])
-                    if raw is not None
-                    else _parse_iso(now_iso)
-                    if now_iso
-                    else None
-                )
-                if actual is None or not (actual < threshold):
-                    return False
-            elif op == "null":
-                is_absent = cond_key not in context or ctx_vals == [""]
-                expected_bool = expected_list[0].lower() == "true"
-                if expected_bool != is_absent:
-                    return False
-            else:
-                return False  # Unknown operator — fail closed
-
-    return True
 
 
 def _is_github_oidc_statement(stmt_conditions: dict[str, dict[str, Any]]) -> bool:
@@ -358,7 +284,7 @@ def matches_oidc_claim(
             stmt.effect == "Deny"
             and _action_matches_statement(stmt, action)
             and _strict_github_federated(stmt)
-            and _eval_condition_block(stmt.conditions, dict(claims), None)
+            and _eval_condition_block(stmt.conditions, dict(claims), None, effect="Deny")
         ):
             return False
 
@@ -367,6 +293,6 @@ def matches_oidc_claim(
         and _action_matches_statement(stmt, action)
         and _strict_github_federated(stmt)
         and _is_github_oidc_statement(stmt.conditions)
-        and _eval_condition_block(stmt.conditions, dict(claims), None)
+        and _eval_condition_block(stmt.conditions, dict(claims), None, effect="Allow")
         for stmt in trust_policy.statements
     )

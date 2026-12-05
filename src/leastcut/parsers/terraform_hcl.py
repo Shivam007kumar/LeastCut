@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -803,16 +804,39 @@ def parse_terraform_file(
     Parse a single Terraform HCL file.
     Returns (principals, policy_documents).
     """
-    variables = variables or {}
-    state = _TFState(tf_file, variables)
+    return parse_terraform_files([Path(tf_file)], variables=variables)
 
-    try:
-        text = tf_file.read_text(encoding="utf-8")
-        parsed = hcl2.loads(text)
-    except Exception:  # noqa: BLE001
+
+def parse_terraform_files(
+    tf_files: list[Path],
+    *,
+    variables: dict[str, str] | None = None,
+) -> tuple[list[IAMPrincipal], list[PolicyDocument]]:
+    """Parse related HCL files into one shared resource/attachment graph."""
+    files = sorted(Path(path) for path in tf_files)
+    if not files:
         return [], []
-
-    state.process_hcl(parsed)
+    state = _TFState(files[0], variables or {})
+    for tf_file in files:
+        state.source_path = str(tf_file)
+        try:
+            text = tf_file.read_text(encoding="utf-8")
+            if re.search(r'\bdynamic\s+"statement"\s*\{', text):
+                warnings.warn(
+                    f"Dynamic IAM statement block in {tf_file} cannot be fully expanded "
+                    "from static HCL; use terraform show -json and --plan-json",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            parsed = hcl2.loads(text)
+        except Exception as exc:  # noqa: BLE001
+            warnings.warn(
+                f"Could not parse Terraform file {tf_file}: {exc}",
+                UserWarning,
+                stacklevel=2,
+            )
+            continue
+        state.process_hcl(parsed)
     return state.build_principals()
 
 
@@ -820,19 +844,12 @@ def parse_terraform_dir(
     tf_dir: Path,
     *,
     variables: dict[str, str] | None = None,
+    recursive: bool = False,
 ) -> tuple[list[IAMPrincipal], list[PolicyDocument]]:
     """
-    Parse all *.tf files in a directory (non-recursive).
+    Parse *.tf files in a directory; set ``recursive=True`` for modules.
     Returns merged (principals, policy_documents).
     """
-    variables = variables or {}
-    all_principals: list[IAMPrincipal] = []
-    all_docs: list[PolicyDocument] = []
-
-    tf_files = sorted(Path(tf_dir).glob("*.tf"))
-    for tf_file in tf_files:
-        principals, docs = parse_terraform_file(tf_file, variables=variables)
-        all_principals.extend(principals)
-        all_docs.extend(docs)
-
-    return all_principals, all_docs
+    root = Path(tf_dir)
+    tf_files = sorted(root.rglob("*.tf") if recursive else root.glob("*.tf"))
+    return parse_terraform_files(tf_files, variables=variables)

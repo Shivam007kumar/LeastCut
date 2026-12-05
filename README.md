@@ -1,13 +1,15 @@
 # LeastCut
 
-**Least-privilege, formally verified. Across cloud IAM, agentic workflows, and AI spend.**
+**Least-privilege IAM and workflow analysis with action-based cut verification.**
 
 LeastCut scans your AWS IAM estate and your GitHub **agentic workflows** (`gh-aw`), finds every
 privilege-escalation path — including cross-plane chains a workflow follows from an OIDC token to
-an over-permissioned role — and computes a **minimum-cost rollback cut** that severs every attack
-path while provably preserving 100 % of observed production usage. A formal verifier re-derives the
-post-cut state from the cut actions alone (anti-tamper), and every result ships as Terraform /
-markdown patches, a PR review, and an interactive web explorer.
+an over-permissioned role — and computes a **deterministic weighted hitting-set-style rollback
+cut** that proposes actions to sever attack paths. The verifier checks the action-derived result
+against supplied usage observations. This is a deterministic heuristic, not a proof of global
+minimum cost. The verifier re-derives the post-cut state from the cut actions alone (anti-tamper),
+and verified results can be emitted as Terraform / markdown patches, a PR review,
+and an interactive web explorer.
 
 ## Architecture
 
@@ -31,7 +33,7 @@ markdown patches, a PR review, and an interactive web explorer.
         ┌───────────────────────┐   ┌─────────────────────────────────┐
         │ Graph (RelateDB)     │   │ Solver                          │
         │  Cypher 25, single   │◄─►│  pathfinder (attack paths)      │
-        │  writer thread       │   │  rollback_cut (min-cost cut)   │
+        │  writer thread       │   │  rollback_cut (weighted cut)   │
         │  NetworkX oracle     │   │  verify_cut  (formal verifier) │
         │  parity, 310/310      │   │  patchgen    (.tf/.md patches) │
         └───────────────────────┘   └───────────────┬─────────────────┘
@@ -145,8 +147,12 @@ Tampered or emptied cut actions fail verification and the CLI refuses to write f
 
 ## Verified benchmark (measured, not estimated)
 
-The offline fixture benchmark is in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md). The public
-repository and 5,000-principal measurements are in
+The offline fixture benchmark is in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md). Its IAM run
+uses generated observations (two synthetic calls per principal: S3 `GetObject` and EC2
+`DescribeInstances`); it is a parser/solver fixture, not production telemetry. The optional public
+stress pass runs strict cuts with zero usage observations, so it measures zero-usage cut behavior
+and does not establish usage-preservation performance. The public repository and 5,000-principal
+measurements are in
 [`benchmarks/PUBLIC_RESULTS.md`](benchmarks/PUBLIC_RESULTS.md); source clones remain outside git
 under `/tmp/leastcut_real_bench`. Results distinguish parser output from a live AWS account scan
 and name the static HCL constructs that need `--plan-json`.
@@ -163,7 +169,7 @@ From `benchmarks/RESULTS.md` (deterministic run, evaluation instant 2026-12-03T0
 | Post-cut attack paths | **0** |
 | Cut actions | 94 |
 | Cut verified | **yes** |
-| Escalation scan / cut / verify time | 0.028 s / 0.054 s / 0.025 s |
+| Escalation scan / cut / verify time | 0.028 s / 0.060 s / 0.039 s |
 | RelateDB vs NetworkX pair parity | 310 / 310 |
 | gh-aw workflows / jobs parsed | 15 / 123 |
 | Unpinned action references found | 122 |

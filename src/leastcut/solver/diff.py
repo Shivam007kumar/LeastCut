@@ -201,6 +201,82 @@ def _grant_usage_policy(principal: IAMPrincipal, statements: list[PolicyStatemen
     return principal.model_copy(update={"inline_policies": new_inline})
 
 
+def _remove_statement_from_principal(
+    principal: IAMPrincipal,
+    policy_id: str,
+    sid: str,
+    statement_index: int | None,
+) -> IAMPrincipal:
+    """Remove an identified statement from one attached or inline policy."""
+    if not policy_id:
+        raise ValueError("remove_statement requires a policy_id")
+    if not sid and statement_index is None:
+        raise ValueError("remove_statement requires a sid or statement_index")
+
+    all_policies = principal.attached_policies + principal.inline_policies
+    matching_policies = [policy for policy in all_policies if policy.id == policy_id]
+    if not matching_policies:
+        raise ValueError(f"remove_statement policy not found: {policy_id}")
+
+    def patch(policy: PolicyDocument) -> PolicyDocument:
+        if policy.id != policy_id:
+            return policy
+        if sid:
+            selected = [
+                index
+                for index, statement in enumerate(policy.statements)
+                if statement.sid == sid
+            ]
+        else:
+            selected = [statement_index] if statement_index is not None else []
+        selected = [index for index in selected if 0 <= index < len(policy.statements)]
+        if not selected:
+            raise ValueError(f"remove_statement selector not found in policy: {policy_id}")
+        statements = [
+            statement
+            for index, statement in enumerate(policy.statements)
+            if index not in selected
+        ]
+        return policy.model_copy(update={"statements": statements})
+
+    return principal.model_copy(update={
+        "attached_policies": [patch(policy) for policy in principal.attached_policies],
+        "inline_policies": [patch(policy) for policy in principal.inline_policies],
+    })
+
+
+def _pin_oidc_sub(principal: IAMPrincipal, details: dict[str, Any]) -> IAMPrincipal:
+    """Apply an OIDC subject condition to all web-identity Allow trust statements."""
+    trust = principal.assume_role_policy
+    if trust is None:
+        return principal
+    condition = details.get("condition")
+    if not isinstance(condition, dict):
+        sub = details.get("sub") or details.get("subject")
+        if not sub:
+            raise ValueError("pin_oidc_sub requires details.condition or details.sub")
+        key = str(details.get("condition_key", "token.actions.githubusercontent.com:sub"))
+        condition = {"StringEquals": {key: sub}}
+    if not all(isinstance(op, str) and isinstance(kv, dict) for op, kv in condition.items()):
+        raise ValueError("pin_oidc_sub condition must be an operator-to-key/value mapping")
+
+    statements: list[PolicyStatement] = []
+    for statement in trust.statements:
+        if statement.effect != "Allow" or not any(
+            action.lower() in {"sts:assumerolewithwebidentity", "sts:*", "*"}
+            for action in statement.actions
+        ):
+            statements.append(statement)
+            continue
+        merged = {op: dict(values) for op, values in statement.conditions.items()}
+        for operator, key_values in condition.items():
+            merged.setdefault(operator, {}).update(key_values)
+        statements.append(statement.model_copy(update={"conditions": merged}))
+    return principal.model_copy(update={
+        "assume_role_policy": trust.model_copy(update={"statements": statements})
+    })
+
+
 # ---------------------------------------------------------------------------
 # Public API: apply_cut_action
 # ---------------------------------------------------------------------------
@@ -218,7 +294,7 @@ def apply_cut_action_to_principal(
       scope_resource→ details: {action, resources: list[str]}
       add_condition → details: {action, condition: dict}
       detach_policy → details: {policy_id}
-      add_owner_tag → no-op at model level (tag is metadata)
+      add_owner_tag → add the owner tag to the principal model
     """
     if action.action_type == "add_deny":
         act = action.details.get("action", "*")
@@ -256,11 +332,27 @@ def apply_cut_action_to_principal(
         ]
         return _grant_usage_policy(principal, stmts)
 
-    if action.action_type in ("add_owner_tag", "pin_oidc_sub"):
-        # Metadata-only actions: no structural change to the principal model
-        return principal
+    if action.action_type == "add_owner_tag":
+        tags = dict(principal.tags)
+        owner = str(action.details.get("owner", ""))
+        if not owner:
+            raise ValueError("add_owner_tag requires a non-empty owner")
+        tags["owner"] = owner
+        return principal.model_copy(update={"tags": tags})
 
-    return principal
+    if action.action_type == "pin_oidc_sub":
+        return _pin_oidc_sub(principal, action.details)
+
+    if action.action_type == "remove_statement":
+        index = action.details.get("statement_index")
+        return _remove_statement_from_principal(
+            principal,
+            str(action.details.get("policy_id", "")),
+            str(action.details.get("sid", "")),
+            int(index) if index is not None else None,
+        )
+
+    raise ValueError(f"Unsupported principal CutAction type: {action.action_type}")
 
 
 def apply_cut_action_to_workflow(
@@ -274,7 +366,7 @@ def apply_cut_action_to_workflow(
     if action.action_type == "trim_domain":
         domain = action.details.get("domain", "")
         return _trim_domain(wf, domain)
-    return wf
+    raise ValueError(f"Unsupported workflow CutAction type: {action.action_type}")
 
 
 def apply_all_cut_actions(
@@ -293,9 +385,23 @@ def apply_all_cut_actions(
     for action in cut_actions:
         tid = action.target_id
         if tid in p_map:
-            p_map[tid] = apply_cut_action_to_principal(p_map[tid], action)
+            if action.action_type == "replace_policy":
+                policy_id = str(action.details.get("policy_id", ""))
+                holders = [
+                    principal_id
+                    for principal_id, principal in p_map.items()
+                    if any(policy.id == policy_id for policy in principal.attached_policies + principal.inline_policies)
+                ]
+                for principal_id in holders:
+                    p_map[principal_id] = apply_cut_action_to_principal(p_map[principal_id], action)
+                if not holders:
+                    p_map[tid] = apply_cut_action_to_principal(p_map[tid], action)
+            else:
+                p_map[tid] = apply_cut_action_to_principal(p_map[tid], action)
         elif tid in wf_map:
             wf_map[tid] = apply_cut_action_to_workflow(wf_map[tid], action)
+        else:
+            raise ValueError(f"CutAction target does not exist: {tid}")
 
     # Preserve original order
     patched_principals = [p_map.get(p.id, p) for p in principals]

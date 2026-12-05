@@ -6,6 +6,7 @@ parse_ghaw_lock(lock_path: Path) -> list[LockJobSpec]
 from __future__ import annotations
 
 import re
+import warnings
 from pathlib import Path
 
 import yaml
@@ -13,7 +14,7 @@ import yaml
 from leastcut.models import LockJobSpec
 
 # SHA-pinned action pattern: owner/repo@40hexchars
-_SHA_PIN_RE = re.compile(r"@[0-9a-f]{40}", re.IGNORECASE)
+_SHA_PIN_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 def _strip_leading_comments(text: str) -> str:
@@ -56,19 +57,39 @@ def parse_ghaw_lock(lock_path: Path) -> list[LockJobSpec]:
 
     try:
         data = yaml.safe_load(cleaned)
-    except yaml.YAMLError:
+    except yaml.YAMLError as exc:
+        warnings.warn(
+            f"Could not parse gh-aw lock file {lock_path}: {exc}",
+            UserWarning,
+            stacklevel=2,
+        )
         return []
 
     if not isinstance(data, dict):
+        warnings.warn(
+            f"gh-aw lock file {lock_path} does not contain a YAML mapping",
+            UserWarning,
+            stacklevel=2,
+        )
         return []
 
     jobs_dict = data.get("jobs", {})
     if not isinstance(jobs_dict, dict):
+        warnings.warn(
+            f"gh-aw lock file {lock_path} has no valid jobs mapping",
+            UserWarning,
+            stacklevel=2,
+        )
         return []
 
     result: list[LockJobSpec] = []
     for job_id, job_data in jobs_dict.items():
         if not isinstance(job_data, dict):
+            warnings.warn(
+                f"Skipping malformed job {job_id!r} in gh-aw lock file {lock_path}: expected a mapping",
+                UserWarning,
+                stacklevel=2,
+            )
             continue
 
         # Permissions dict
@@ -86,10 +107,12 @@ def parse_ghaw_lock(lock_path: Path) -> list[LockJobSpec]:
             steps = []
         uses_list = _collect_uses_from_steps(steps)
 
-        # Identify unpinned actions (uses: without 40-hex SHA)
+        local_actions = [use for use in uses_list if use.startswith("./")]
+        # Keep the historical unpinned_actions list intact for compatibility;
+        # local action paths are separately classified and are not remote refs.
         unpinned: list[str] = [
             u for u in uses_list
-            if not _SHA_PIN_RE.search(u)
+            if not _is_sha_pinned(u)
         ]
 
         result.append(
@@ -97,9 +120,19 @@ def parse_ghaw_lock(lock_path: Path) -> list[LockJobSpec]:
                 job_id=str(job_id),
                 uses=uses_list,
                 unpinned_actions=unpinned,
+                local_actions=local_actions,
                 id_token_write=id_token_write,
                 permissions=permissions,
             )
         )
 
     return result
+
+
+def _is_sha_pinned(reference: str) -> bool:
+    if reference.startswith("./"):
+        return False
+    if reference.count("@") != 1:
+        return False
+    _, separator, ref = reference.rpartition("@")
+    return bool(separator and _SHA_PIN_RE.fullmatch(ref))

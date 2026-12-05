@@ -36,6 +36,7 @@ from leastcut.models import (
 from leastcut.parsers.ghaw_md import parse_ghaw_markdown
 from leastcut.parsers.rules import load_pathfinding_rules
 from leastcut.parsers.terraform_hcl import parse_terraform_dir
+from leastcut.parsers.terraform_plan_json import parse_terraform_plan_json
 from leastcut.parsers.usage import parse_usage_jsonl
 from leastcut.report.pr_markdown import render_pr_markdown
 from leastcut.solver.diff import apply_all_cut_actions
@@ -44,7 +45,9 @@ from leastcut.solver.pathfinder import find_attack_paths
 from leastcut.solver.rollback_cut import DEFAULT_NOW, compute_rollback_cut
 from leastcut.solver.verify_cut import verify_cut
 
-WEB_DIR = Path(__file__).resolve().parents[3] / "web"
+_REPO_WEB_DIR = Path(__file__).resolve().parents[3] / "web"
+_PKG_WEB_DIR = Path(__file__).resolve().parents[1] / "web_static"
+WEB_DIR = _REPO_WEB_DIR if _REPO_WEB_DIR.is_dir() else _PKG_WEB_DIR
 _TF_VARS = {"aws_assume_role_arn": "arn:aws:iam::123456789012:role/attacker"}
 
 
@@ -56,19 +59,36 @@ _TF_VARS = {"aws_assume_role_arn": "arn:aws:iam::123456789012:role/attacker"}
 class _GraphState:
     """Pre-computed before/after pipeline state for the API."""
 
-    def __init__(self, tf_dir, ghaw_dir, rules_dir, usage_path) -> None:
-        self.rules = load_pathfinding_rules(Path(rules_dir), cloud="aws")
+    def __init__(self, tf_dir, ghaw_dir, rules_dir, usage_path, plan_json=None) -> None:
+        rules_path = Path(rules_dir)
+        bundled_rules = Path(__file__).resolve().parents[1] / "data" / "rules" / "pathfinding"
+        if (
+            not rules_path.exists()
+            and rules_path == Path("data/rules/pathfinding")
+            and bundled_rules.exists()
+        ):
+            rules_path = bundled_rules
+        self.rules = load_pathfinding_rules(rules_path, cloud="aws")
         self.principals: list[IAMPrincipal] = []
         self.patches_input: dict[Path, str] = {}
-        if tf_dir:
+        if plan_json:
+            self.principals, _ = parse_terraform_plan_json(Path(plan_json))
+        elif tf_dir:
             tf_dir = Path(tf_dir)
-            ps, _ = parse_terraform_dir(tf_dir, variables=_TF_VARS)
+            ps, _ = parse_terraform_dir(tf_dir, variables=_TF_VARS, recursive=True)
             self.principals.extend(ps)
-            for tf_path in sorted(tf_dir.glob("*.tf")):
+            for tf_path in sorted(tf_dir.rglob("*.tf")):
                 self.patches_input[tf_path] = tf_path.read_text()
         self.workflows: list[WorkflowSpec] = []
         if ghaw_dir:
-            for md in sorted(Path(ghaw_dir).glob("*.md")):
+            workflow_root = Path(ghaw_dir)
+            for md in sorted(workflow_root.rglob("*.md")):
+                if not (
+                    md.parent == workflow_root
+                    or md.with_suffix(".lock.yml").is_file()
+                    or ".github" in md.parts and "workflows" in md.parts
+                ):
+                    continue
                 self.workflows.append(parse_ghaw_markdown(md))
                 self.patches_input.setdefault(md, md.read_text())
         self.usage: list[ObservedUsage] = (
@@ -88,6 +108,7 @@ class _GraphState:
             self.rules,
             self.usage,
             original_workflows=self.workflows,
+            strict_usage_matching=bool(usage_path),
         )
         # After-cut
         self.after_principals, self.after_workflows = apply_all_cut_actions(
@@ -97,7 +118,7 @@ class _GraphState:
             self.after_principals, self.rules, self.after_workflows,
             now_iso=DEFAULT_NOW,
         )
-        self.patches = generate_patches(self.cut, self.patches_input)
+        self.patches = generate_patches(self.cut, self.patches_input, self.principals)
         self.pr_markdown = render_pr_markdown(
             self.principals, self.rules, self.workflows, self.usage,
             cut=self.cut, report=self.report, patches=self.patches,
@@ -312,6 +333,7 @@ def create_app(
     rules_dir: str = "data/rules/pathfinding",
     usage: str | None = None,
     db: str = ":memory:",
+    plan_json: str | None = None,
 ) -> FastAPI:
     """
     Build the LeastCut explorer app.
@@ -324,7 +346,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        state_holder["state"] = _GraphState(tf_dir, ghaw_dir, rules_dir, usage)
+        state_holder["state"] = _GraphState(
+            tf_dir, ghaw_dir, rules_dir, usage, plan_json=plan_json
+        )
         if db and db != ":memory:":
             actor = GraphActor(db)
             init_schema(actor)

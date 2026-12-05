@@ -8,8 +8,10 @@ No imports from leastcut.evaluator, leastcut.graph, or leastcut.solver.
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 import re
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 
 import networkx as nx
 
@@ -67,88 +69,119 @@ def _eval_condition_block(
     conditions: dict[str, dict[str, list[str] | str]],
     context: dict[str, str | list[str]],
     now_iso: str | None,
+    *,
+    effect: str = "Allow",
 ) -> bool:
-    """
-    Evaluate all condition operators. Returns True only when every condition passes.
+    """Independent reference evaluator for IAM condition operators."""
+    def as_values(value):
+        return list(value) if isinstance(value, (list, tuple, set)) else [value]
 
-    Supported operators:
-      StringEquals, StringLike, ArnLike, StringNotEquals,
-      DateGreaterThan, DateLessThan, Null
-    """
+    def parse_date(value):
+        raw = str(value).replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(raw)
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+    def compare(op, actual, expected):
+        actual_s = str(actual)
+        expected_s = [str(value) for value in expected]
+        if op in {"stringequals", "arnequals"}:
+            return actual_s in expected_s
+        if op == "stringequalsignorecase":
+            return actual_s.casefold() in {value.casefold() for value in expected_s}
+        if op in {"stringlike", "arnlike"}:
+            return any(fnmatch.fnmatchcase(actual_s, value) for value in expected_s)
+        if op in {"stringnotequals", "arnnotequals"}:
+            return actual_s not in expected_s
+        if op == "stringnotequalsignorecase":
+            return actual_s.casefold() not in {value.casefold() for value in expected_s}
+        if op in {"stringnotlike", "arnnotlike"}:
+            return not any(fnmatch.fnmatchcase(actual_s, value) for value in expected_s)
+        if op == "bool":
+            actual_b = actual if isinstance(actual, bool) else actual_s.casefold() == "true"
+            return actual_b in {
+                value if isinstance(value, bool) else str(value).casefold() == "true"
+                for value in expected
+            }
+        if op in {"ipaddress", "notipaddress"}:
+            try:
+                address = ipaddress.ip_address(actual_s)
+                found = any(address in ipaddress.ip_network(value, strict=False) for value in expected_s)
+            except ValueError:
+                found = False
+            return found if op == "ipaddress" else not found
+        if op.startswith("numeric"):
+            try:
+                number = Decimal(actual_s)
+                bounds = [Decimal(value) for value in expected_s]
+            except (InvalidOperation, ValueError):
+                return False
+            comparisons = {
+                "numericequals": lambda bound: number == bound,
+                "numericnotequals": lambda bound: number != bound,
+                "numericlessthan": lambda bound: number < bound,
+                "numericlessthanequals": lambda bound: number <= bound,
+                "numericgreaterthan": lambda bound: number > bound,
+                "numericgreaterthanequals": lambda bound: number >= bound,
+            }
+            return any(comparisons[op](bound) for bound in bounds) if op in comparisons else False
+        if op.startswith("date"):
+            try:
+                value = parse_date(actual)
+                bounds = [parse_date(raw) for raw in expected]
+            except (TypeError, ValueError, OverflowError):
+                return False
+            comparisons = {
+                "dateequals": lambda bound: value == bound,
+                "datenotequals": lambda bound: value != bound,
+                "dategreaterthan": lambda bound: value > bound,
+                "dategreaterthanequals": lambda bound: value >= bound,
+                "datelessthan": lambda bound: value < bound,
+                "datelessthanequals": lambda bound: value <= bound,
+            }
+            return any(comparisons[op](bound) for bound in bounds) if op in comparisons else False
+        return False
+
+    negative = {"stringnotequals", "stringnotlike", "stringnotequalsignorecase", "arnnotequals", "arnnotlike", "notipaddress", "numericnotequals", "datenotequals"}
     for operator, key_vals in conditions.items():
+        raw_op = operator.casefold()
+        set_mode = ""
+        op = raw_op
+        if ":" in raw_op:
+            prefix, op = raw_op.split(":", 1)
+            if prefix not in {"foranyvalue", "forallvalues"}:
+                if effect == "Deny":
+                    continue
+                return False
+            set_mode = "any" if prefix == "foranyvalue" else "all"
+        if_exists = op.endswith("ifexists")
+        if if_exists:
+            op = op[:-8]
+        supported = {"stringequals", "stringequalsignorecase", "stringlike", "stringnotequals", "stringnotlike", "stringnotequalsignorecase", "arnequals", "arnnotequals", "arnlike", "arnnotlike", "bool", "ipaddress", "notipaddress", "numericequals", "numericnotequals", "numericlessthan", "numericlessthanequals", "numericgreaterthan", "numericgreaterthanequals", "dateequals", "datenotequals", "dategreaterthan", "dategreaterthanequals", "datelessthan", "datelessthanequals", "null"}
+        if op not in supported:
+            if effect == "Deny":
+                continue
+            return False
+        if not isinstance(key_vals, dict):
+            if effect == "Deny":
+                continue
+            return False
         for cond_key, expected_raw in key_vals.items():
-            expected_list: list[str] = (
-                [expected_raw] if isinstance(expected_raw, str) else list(expected_raw)
-            )
-            ctx_val = context.get(cond_key, "")
-            ctx_vals: list[str] = (
-                [ctx_val] if isinstance(ctx_val, str) else list(ctx_val)
-            )
-
-            op = operator.lower()
-
-            if op == "stringequals":
-                # Any ctx_val matches any expected → pass
-                if not any(cv == ev for cv in ctx_vals for ev in expected_list):
-                    return False
-
-            elif op == "stringlike":
-                if not any(
-                    _glob_match(ev, cv) for cv in ctx_vals for ev in expected_list
-                ):
-                    return False
-
-            elif op == "arnlike":
-                # ARN glob matching (same semantics as StringLike for our purposes)
-                if not any(
-                    _glob_match(ev, cv) for cv in ctx_vals for ev in expected_list
-                ):
-                    return False
-
-            elif op == "stringnotequals":
-                # Passes only when NO ctx_val equals any expected
-                if any(cv == ev for cv in ctx_vals for ev in expected_list):
-                    return False
-
-            elif op == "dategreaterthan":
-                # Requires that the context key's datetime > threshold.
-                # For aws:TokenIssueTime the context value comes from now_iso when
-                # the caller supplies it, otherwise deny the action (conservative).
-                threshold_iso = expected_list[0]
-                threshold = _parse_iso(threshold_iso)
-                # Resolve token issue time from explicit context, then fall back to now.
-                raw_time = context.get(cond_key)
-                if raw_time is not None:
-                    actual_dt = _parse_iso(raw_time if isinstance(raw_time, str) else raw_time[0])
-                elif now_iso is not None:
-                    actual_dt = _parse_iso(now_iso)
-                else:
-                    return False  # Cannot evaluate → deny
-                if not (actual_dt > threshold):
-                    return False
-
-            elif op == "datelessthan":
-                threshold_iso = expected_list[0]
-                threshold = _parse_iso(threshold_iso)
-                raw_time = context.get(cond_key)
-                if raw_time is not None:
-                    actual_dt = _parse_iso(raw_time if isinstance(raw_time, str) else raw_time[0])
-                elif now_iso is not None:
-                    actual_dt = _parse_iso(now_iso)
-                else:
-                    return False
-                if not (actual_dt < threshold):
-                    return False
-
-            elif op == "null":
-                # "Null" with value "true" → key must be absent; "false" → must be present
-                is_absent = cond_key not in context or ctx_vals == [""]
-                expected_bool = expected_list[0].lower() == "true"
-                if expected_bool != is_absent:
-                    return False
-
-            # Unknown operators: fail closed
+            expected = as_values(expected_raw)
+            present = cond_key in context
+            actuals = as_values(context[cond_key]) if present else []
+            if op == "null":
+                absent = not present or not actuals or actuals == [""]
+                matched = absent == any(str(value).casefold() == "true" for value in expected)
+            elif not present and if_exists:
+                matched = True
+            elif not present and op in {"dategreaterthan", "dategreaterthanequals", "datelessthan", "datelessthanequals"} and now_iso:
+                matched = compare(op, now_iso, expected)
+            elif not present or not actuals:
+                matched = set_mode == "all"
             else:
+                results = [compare(op, value, expected) for value in actuals]
+                matched = any(results) if set_mode == "any" else all(results) if set_mode == "all" or op in negative else any(results)
+            if not matched:
                 return False
 
     return True
@@ -184,7 +217,7 @@ def _statement_allows(
         if not any(_resource_matches(r, resource) for r in stmt.resources):
             return False
     # Conditions
-    if stmt.conditions and not _eval_condition_block(stmt.conditions, context, now_iso):  # noqa: SIM103
+    if stmt.conditions and not _eval_condition_block(stmt.conditions, context, now_iso, effect="Allow"):  # noqa: SIM103
         return False
     return True
 
@@ -211,7 +244,7 @@ def _statement_denies(
     else:
         if not any(_resource_matches(r, resource) for r in stmt.resources):
             return False
-    if stmt.conditions and not _eval_condition_block(stmt.conditions, context, now_iso):  # noqa: SIM103
+    if stmt.conditions and not _eval_condition_block(stmt.conditions, context, now_iso, effect="Deny"):  # noqa: SIM103
         return False
     return True
 
@@ -646,7 +679,7 @@ def oracle_matches_oidc_claim(
             stmt.effect == "Deny"
             and action_matches(stmt)
             and github_principal_matches(stmt)
-            and _eval_condition_block(stmt.conditions, dict(claims), None)
+            and _eval_condition_block(stmt.conditions, dict(claims), None, effect="Deny")
         ):
             return False
 
@@ -667,7 +700,7 @@ def oracle_matches_oidc_claim(
         if not is_oidc:
             continue
         # Evaluate all conditions against claims
-        if _eval_condition_block(raw_conds, dict(claims), None):
+        if _eval_condition_block(raw_conds, dict(claims), None, effect="Allow"):
             return True
     return False
 

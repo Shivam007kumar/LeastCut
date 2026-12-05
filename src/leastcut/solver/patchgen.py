@@ -16,14 +16,18 @@ Supported file types:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from ruamel.yaml import YAML
 
-from leastcut.models import CutAction, CutResult
+from leastcut.models import CutAction, CutResult, IAMPrincipal, PolicyStatement
+from leastcut.parsers.terraform_hcl import parse_terraform_file
+from leastcut.solver.diff import apply_cut_action_to_principal
 
 # ---------------------------------------------------------------------------
 # YAML frontmatter helpers (comment-preserving via ruamel.yaml rt)
@@ -155,6 +159,22 @@ def _hcl_list(items: list[str]) -> str:
     return "[" + ", ".join(_hcl_string(i) for i in items) + "]"
 
 
+def _hcl_value(value: Any) -> str:
+    if isinstance(value, str):
+        return _hcl_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_hcl_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(
+            f"{key} = {_hcl_value(item)}" for key, item in value.items()
+        ) + " }"
+    return _hcl_string(str(value))
+
+
 def _statements_to_hcl_jsonencode(statements) -> str:
     """Build a Terraform jsonencode({...}) body in HCL object syntax."""
     stmt_parts: list[str] = []
@@ -171,15 +191,9 @@ def _statements_to_hcl_jsonencode(statements) -> str:
         elif s.resources:
             fields.append(f"Resource = {_hcl_list(s.resources)}")
         if s.conditions:
-            # Serialize conditions as nested HCL maps
-            cond_parts: list[str] = []
-            for op, kv in s.conditions.items():
-                inner = ", ".join(
-                    f"{k} = {_hcl_string(v) if isinstance(v, str) else _hcl_list([str(x) for x in v])}"
-                    for k, v in (kv.items() if isinstance(kv, dict) else [])
-                )
-                cond_parts.append(f"{op} = {{ {inner} }}")
-            fields.append("Condition = { " + ", ".join(cond_parts) + " }")
+            fields.append("Condition = " + _hcl_value(s.conditions))
+        if s.principals:
+            fields.append("Principal = " + _hcl_value(s.principals))
         stmt_parts.append("      {\n        " + "\n        ".join(fields) + "\n      }")
 
     stmt_block = ",\n".join(stmt_parts) if stmt_parts else ""
@@ -218,36 +232,39 @@ def _find_jsonencode_end(text: str, start: int) -> int | None:
     return None
 
 
-def _patch_tf_policy_body(
-    original_text: str, policy_name: str, new_statements
+def _patch_tf_jsonencode_attribute(
+    original_text: str,
+    resource_type: str,
+    resource_name: str,
+    attribute: str,
+    new_statements,
 ) -> str:
     """
-    Replace the jsonencode(...) policy body of the aws_iam_policy resource
-    named *policy_name* with new statements serialized in HCL syntax.
+    Replace a policy-valued jsonencode attribute in a named Terraform resource.
     """
     # Locate the resource block header
-    header = f'resource "aws_iam_policy" "{policy_name}"'
+    header = f'resource "{resource_type}" "{resource_name}"'
     header_idx = original_text.find(header)
     if header_idx == -1:
         return original_text
 
-    # Find 'policy = jsonencode(' after the header (within ~8 KB).
-    # Negative lookbehind so 'assume_role_policy = jsonencode(' does NOT match.
+    # Find the requested attribute within the resource block.
     window = original_text[header_idx : header_idx + 8192]
-    m = re.search(r"(?<![A-Za-z_])policy\s*=\s*jsonencode\(", window)
+    attr = re.escape(attribute)
+    m = re.search(rf"(?<![A-Za-z_]){attr}\s*=\s*jsonencode\(", window)
     if m is None:
         # Data-source policy reference: policy = data.aws_iam_policy_document.NAME.json
         # Replace the reference with an inline jsonencode body.
         m2 = re.search(
-            r"(?<![A-Za-z_])policy\s*=\s*data\.aws_iam_policy_document\.[\w-]+\.json",
+            rf"(?<![A-Za-z_]){attr}\s*=\s*data\.aws_iam_policy_document\.[\w-]+\.json",
             window,
-        )
+        ) if attribute == "policy" else None
         if m2 is None:
             return original_text
         new_body = _statements_to_hcl_jsonencode(new_statements)
         return (
             original_text[: m2.start() + header_idx]
-            + "policy = "
+            + f"{attribute} = "
             + new_body
             + original_text[m2.end() + header_idx :]
         )
@@ -262,9 +279,15 @@ def _patch_tf_policy_body(
     new_body = _statements_to_hcl_jsonencode(new_statements)
     return (
         original_text[: m.start() + header_idx]
-        + "policy = "
+        + f"{attribute} = "
         + new_body
         + original_text[abs_close + 1 :]
+    )
+
+
+def _patch_tf_policy_body(original_text: str, policy_name: str, new_statements) -> str:
+    return _patch_tf_jsonencode_attribute(
+        original_text, "aws_iam_policy", policy_name, "policy", new_statements
     )
 
 
@@ -331,6 +354,285 @@ def _inject_owner_tag(
     return original_text
 
 
+_CONDITION_INVERSES = {
+    "stringequals": "StringNotEquals",
+    "stringnotequals": "StringEquals",
+    "stringlike": "StringNotLike",
+    "stringnotlike": "StringLike",
+    "stringequalsignorecase": "StringNotEqualsIgnoreCase",
+    "stringnotequalsignorecase": "StringEqualsIgnoreCase",
+    "arnequals": "ArnNotEquals",
+    "arnnotequals": "ArnEquals",
+    "arnlike": "ArnNotLike",
+    "arnnotlike": "ArnLike",
+    "ipaddress": "NotIpAddress",
+    "notipaddress": "IpAddress",
+    "numericequals": "NumericNotEquals",
+    "numericnotequals": "NumericEquals",
+    "numericlessthan": "NumericGreaterThanEquals",
+    "numericlessthanequals": "NumericGreaterThan",
+    "numericgreaterthan": "NumericLessThanEquals",
+    "numericgreaterthanequals": "NumericLessThan",
+    "dateequals": "DateNotEquals",
+    "datenotequals": "DateEquals",
+    "datelessthan": "DateGreaterThanEquals",
+    "datelessthanequals": "DateGreaterThan",
+    "dategreaterthan": "DateLessThanEquals",
+    "dategreaterthanequals": "DateLessThan",
+    "null": "Null",
+    "bool": "Bool",
+}
+
+
+def _action_deny_statements(action: CutAction) -> list[PolicyStatement]:
+    """Convert a supported restrictive CutAction into explicit Deny statements."""
+    details = action.details
+    if action.action_type == "add_deny":
+        return [PolicyStatement(
+            effect="Deny",
+            actions=[str(details.get("action", "*"))],
+            resources=[str(details.get("resource", "*"))],
+            not_resources=[str(value) for value in details.get("not_resources", [])],
+            conditions=details.get("conditions", {}) or {},
+        )]
+    if action.action_type == "scope_resource":
+        resources = [str(value) for value in details.get("resources", [])]
+        if not resources:
+            raise ValueError("scope_resource action requires at least one retained resource")
+        return [PolicyStatement(
+            effect="Deny",
+            actions=[str(details.get("action", "*"))],
+            not_resources=resources,
+        )]
+    if action.action_type == "add_condition":
+        requested = details.get("condition", {})
+        if not isinstance(requested, dict) or not requested:
+            raise ValueError("add_condition action requires a non-empty condition")
+        denies: list[PolicyStatement] = []
+        for operator, key_values in requested.items():
+            if not isinstance(key_values, dict):
+                raise TypeError(f"Invalid add_condition value for {operator}")
+            prefix, separator, base = str(operator).partition(":")
+            base_operator = base if separator else str(operator)
+            if_exists = base_operator.casefold().endswith("ifexists")
+            if if_exists:
+                base_operator = base_operator[:-8]
+            inverse = _CONDITION_INVERSES.get(base_operator.casefold())
+            if inverse is None:
+                raise ValueError(f"Cannot safely invert condition operator: {operator}")
+            if separator:
+                if prefix.casefold() == "foranyvalue":
+                    inverse_prefix = "ForAllValues"
+                elif prefix.casefold() == "forallvalues":
+                    inverse_prefix = "ForAnyValue"
+                else:
+                    raise ValueError(f"Cannot safely invert condition operator: {operator}")
+                inverse = f"{inverse_prefix}:{inverse}"
+            for key, value in key_values.items():
+                normalized_base = base_operator.casefold()
+                if normalized_base in {"bool", "null"}:
+                    value_items = value if isinstance(value, list) else [value]
+                    value = [not (item if isinstance(item, bool) else str(item).casefold() == "true") for item in value_items]
+                deny_conditions = {inverse: {str(key): value}}
+                if if_exists:
+                    # The original IfExists condition matches absent keys.
+                    # Require key presence before applying its inverse.
+                    deny_conditions["Null"] = {str(key): "false"}
+                denies.append(PolicyStatement(
+                    effect="Deny",
+                    actions=[str(details.get("action", "*"))],
+                    resources=["*"],
+                    conditions=deny_conditions,
+                ))
+        return denies
+    return []
+
+
+def _local_tf_principals(
+    file_path: Path,
+    text: str,
+    supplied_principals: list[IAMPrincipal],
+) -> list[IAMPrincipal]:
+    parsed: list[IAMPrincipal] = []
+    if file_path.is_file():
+        try:
+            parsed, _ = parse_terraform_file(file_path)
+        except Exception:  # noqa: BLE001 - patching must continue to safe diagnostics
+            parsed = []
+    if parsed:
+        return parsed
+    for match in re.finditer(r'resource\s+"aws_iam_(role|user|group)"\s+"([^\"]+)"', text):
+        kind, name = match.groups()
+        candidate = next((p for p in supplied_principals if p.name == name and p.kind == kind), None)
+        if candidate is not None:
+            parsed.append(candidate)
+        else:
+            parsed.append(IAMPrincipal(id=name, name=name, kind=kind))
+    return parsed
+
+
+def _principal_matches_target(principal: IAMPrincipal, target_id: str) -> bool:
+    if target_id in {principal.id, principal.name, principal.arn}:
+        return True
+    marker = f":{principal.kind}/"
+    return target_id.endswith((marker + principal.name, marker + principal.name.split("/")[-1]))
+
+
+def _append_inline_deny_resource(
+    text: str,
+    principal: IAMPrincipal,
+    actions: list[CutAction],
+) -> str:
+    statements = [
+        statement
+        for action in actions
+        for statement in _action_deny_statements(action)
+    ]
+    if not statements:
+        return text
+    resource_type = {
+        "role": "aws_iam_role_policy",
+        "user": "aws_iam_user_policy",
+        "group": "aws_iam_group_policy",
+    }.get(principal.kind)
+    identity_type = f"aws_iam_{principal.kind}"
+    if resource_type is None or f'resource "{identity_type}" "{principal.name}"' not in text:
+        return text
+    token = hashlib.sha1(principal.id.encode("utf-8")).hexdigest()[:10]
+    label = f"leastcut_deny_{token}"
+    existing_labels = set(re.findall(r'resource\s+"[^"]+"\s+"([^"]+)"', text))
+    suffix = 1
+    base_label = label
+    while label in existing_labels:
+        label = f"{base_label}_{suffix}"
+        suffix += 1
+    ref_attribute = {"role": "role", "user": "user", "group": "group"}[principal.kind]
+    block = (
+        f'\nresource "{resource_type}" "{label}" {{\n'
+        f'  name = "leastcut-deny-{token}"\n'
+        f'  {ref_attribute} = {identity_type}.{principal.name}.name\n'
+        f'  policy = {_statements_to_hcl_jsonencode(statements)}\n'
+        "}\n"
+    )
+    return text.rstrip() + "\n" + block
+
+
+def _snapshot_identity_matches(item: dict, target_id: str) -> bool:
+    candidates = {
+        str(item.get("UserName") or ""),
+        str(item.get("RoleName") or ""),
+        str(item.get("GroupName") or ""),
+        str(item.get("Arn") or ""),
+    }
+    if target_id in candidates:
+        return True
+    arn = str(item.get("Arn") or "")
+    if ":role/" in arn:
+        role_path = arn.split(":role/", 1)[1]
+        return target_id in {role_path, role_path.rsplit("/", 1)[-1]}
+    return False
+
+
+def _apply_snapshot_trust_action(item: dict, action: CutAction) -> bool:
+    """Apply pin_oidc_sub to a role's serialized trust policy."""
+    raw_policy = item.get("AssumeRolePolicyDocument")
+    if isinstance(raw_policy, str):
+        try:
+            policy = json.loads(raw_policy)
+        except json.JSONDecodeError:
+            return False
+    elif isinstance(raw_policy, dict):
+        policy = raw_policy
+    else:
+        return False
+    if not isinstance(policy, dict):
+        return False
+    condition = action.details.get("condition")
+    if not isinstance(condition, dict):
+        subject = action.details.get("sub") or action.details.get("subject")
+        if not subject:
+            raise ValueError("pin_oidc_sub requires details.condition or details.sub")
+        key = str(action.details.get("condition_key", "token.actions.githubusercontent.com:sub"))
+        condition = {"StringEquals": {key: subject}}
+    statements = policy.get("Statement", [])
+    if isinstance(statements, dict):
+        statements = [statements]
+    changed = False
+    for statement in statements:
+        if not isinstance(statement, dict) or str(statement.get("Effect", "")).casefold() != "allow":
+            continue
+        actions = statement.get("Action", [])
+        actions = [actions] if isinstance(actions, str) else actions
+        if not any(
+            str(value).casefold() in {"sts:assumerolewithwebidentity", "sts:*", "*"}
+            for value in actions
+        ):
+            continue
+        current = statement.setdefault("Condition", {})
+        if not isinstance(current, dict):
+            raise TypeError("Role trust policy Condition must be a mapping")
+        for operator, values in condition.items():
+            if not isinstance(values, dict):
+                raise TypeError("pin_oidc_sub condition values must be mappings")
+            existing = current.setdefault(operator, {})
+            if not isinstance(existing, dict):
+                raise TypeError("Role trust condition operator must contain a mapping")
+            existing.update(values)
+        changed = True
+    if changed:
+        item["AssumeRolePolicyDocument"] = (
+            json.dumps(policy) if isinstance(raw_policy, str) else policy
+        )
+    return changed
+
+
+def _patch_iam_snapshot(data: dict, actions: list[CutAction]) -> bool:
+    changed = False
+    identity_lists = (
+        ("UserDetailList", "UserPolicyList", "user"),
+        ("RoleDetailList", "RolePolicyList", "role"),
+        ("GroupDetailList", "GroupPolicyList", "group"),
+    )
+    for entries_key, policies_key, kind in identity_lists:
+        entries = data.get(entries_key)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            target_actions = [a for a in actions if _snapshot_identity_matches(item, a.target_id)]
+            deny_actions = [
+                a for a in target_actions
+                if a.action_type in {"add_deny", "scope_resource", "add_condition"}
+            ]
+            if deny_actions:
+                statements = [s for a in deny_actions for s in _action_deny_statements(a)]
+                digest = hashlib.sha1(str(item.get("Arn", item.get(f"{kind.title()}Name", ""))).encode()).hexdigest()[:10]
+                item.setdefault(policies_key, []).append({
+                    "PolicyName": f"LeastCutDeny-{digest}",
+                    "PolicyDocument": {
+                        "Version": "2012-10-17",
+                        "Statement": [_build_statement_dict(s) for s in statements],
+                    },
+                })
+                changed = True
+            for action in target_actions:
+                if action.action_type == "pin_oidc_sub" and kind == "role":
+                    changed = _apply_snapshot_trust_action(item, action) or changed
+                if action.action_type != "add_owner_tag":
+                    continue
+                owner = str(action.details.get("owner", ""))
+                tags = item.setdefault("Tags", [])
+                if isinstance(tags, list):
+                    existing = next((tag for tag in tags if isinstance(tag, dict) and tag.get("Key") == "owner"), None)
+                    if existing is None:
+                        tags.append({"Key": "owner", "Value": owner})
+                    else:
+                        existing["Value"] = owner
+                    changed = True
+    return changed
+
+
 # ---------------------------------------------------------------------------
 # IAM JSON statement serialization
 # ---------------------------------------------------------------------------
@@ -363,6 +665,7 @@ def _build_statement_dict(stmt) -> dict:
 def generate_patches(
     cut: CutResult,
     original_files: dict[Path, str],
+    principals: list[IAMPrincipal] | None = None,
 ) -> dict[Path, str]:
     """
     Generate file-level patches from a CutResult.
@@ -372,6 +675,7 @@ def generate_patches(
     result: dict[Path, str] = {}
     if not original_files:
         return result
+    supplied_principals = list(principals or [])
 
     targeted_workflows: set[str] = set()
     for action in cut.actions:
@@ -391,25 +695,57 @@ def generate_patches(
 
         elif suffix == ".tf":
             patched_text = original_text
+            local_principals = _local_tf_principals(
+                Path(file_path), original_text, supplied_principals
+            )
             for pol in cut.modified_policies:
-                if not pol.statements:
-                    # Empty replacement still needs writing (strips escalation)
-                    pass
                 attempt = _patch_tf_policy_body(
-                    patched_text, pol.name, pol.statements
+                    patched_text, pol.id, pol.statements
                 )
                 if attempt != patched_text:
                     patched_text = attempt
-            # Inject FinOps owner tags
-            for action in cut.actions:
-                if action.action_type != "add_owner_tag":
-                    continue
-                owner = str(action.details.get("owner", ""))
-                attempt = _inject_owner_tag(
-                    patched_text, action.target_id, owner
-                )
-                if attempt != patched_text:
-                    patched_text = attempt
+            for local_principal in local_principals:
+                relevant: list[CutAction] = []
+                for action in cut.actions:
+                    if _principal_matches_target(local_principal, action.target_id):
+                        relevant.append(action)
+                        continue
+                    supplied = next(
+                        (p for p in supplied_principals if p.id == action.target_id),
+                        None,
+                    )
+                    if supplied is not None and supplied.kind == local_principal.kind and (
+                        supplied.name == local_principal.name
+                        or _principal_matches_target(local_principal, supplied.arn)
+                    ):
+                        relevant.append(action)
+
+                for action in relevant:
+                    if action.action_type == "add_owner_tag":
+                        patched_text = _inject_owner_tag(
+                            patched_text,
+                            local_principal.name,
+                            str(action.details.get("owner", "")),
+                        )
+                    elif action.action_type == "pin_oidc_sub":
+                        updated = apply_cut_action_to_principal(local_principal, action)
+                        if updated.assume_role_policy is not None and updated.assume_role_policy != local_principal.assume_role_policy:
+                            patched_text = _patch_tf_jsonencode_attribute(
+                                patched_text,
+                                f"aws_iam_{local_principal.kind}",
+                                local_principal.name,
+                                "assume_role_policy",
+                                updated.assume_role_policy.statements,
+                            )
+
+                deny_actions = [
+                    action for action in relevant
+                    if action.action_type in {"add_deny", "scope_resource", "add_condition"}
+                ]
+                if deny_actions:
+                    patched_text = _append_inline_deny_resource(
+                        patched_text, local_principal, deny_actions
+                    )
             if patched_text != original_text:
                 result[Path(file_path)] = patched_text
 
@@ -418,17 +754,34 @@ def generate_patches(
                 data = json.loads(original_text)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(data, dict):
+                continue
             changed = False
+            changed = _patch_iam_snapshot(data, cut.actions)
             for pol in cut.modified_policies:
-                if pol.statements and (
-                    not getattr(pol, "source_path", "")
-                    or pol.source_path == str(file_path)
-                ):
+                if pol.source_path and Path(pol.source_path).resolve() != Path(file_path).resolve():
+                    continue
+                source_match = getattr(pol, "source_path", "") == str(file_path)
+                id_match = str(data.get("Id", "")) == pol.id or str(data.get("Id", "")) == pol.name
+                if source_match or id_match:
                     data["Statement"] = [
                         _build_statement_dict(s) for s in pol.statements
                     ]
                     changed = True
                     break
+            if "Statement" in data:
+                for action in cut.actions:
+                    if action.target_id not in {str(data.get("Id", "")), str(data.get("PolicyName", ""))}:
+                        continue
+                    statements = _action_deny_statements(action)
+                    if statements:
+                        existing = data.get("Statement", [])
+                        if isinstance(existing, dict):
+                            existing = [existing]
+                        data["Statement"] = list(existing) + [
+                            _build_statement_dict(statement) for statement in statements
+                        ]
+                        changed = True
             if changed:
                 result[Path(file_path)] = json.dumps(data, indent=2) + "\n"
 

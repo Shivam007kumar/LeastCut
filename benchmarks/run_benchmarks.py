@@ -1,11 +1,12 @@
 #!/usr/bin/env python
 """
-LeastCut deterministic end-to-end benchmark over the real offline datasets.
+LeastCut deterministic end-to-end benchmark over offline fixtures and datasets.
 
 Measures (no network, no randomness — fixed DEFAULT_NOW evaluation):
   1. iam-vulnerable playground (49 .tf files + 58 rules):
      principals, policies, pre-cut escalations, post-cut escalations (0),
-     cut actions, verification time, RelateDB vs NetworkX query timings.
+     cut actions, verification time, RelateDB vs NetworkX query timings. Usage
+     observations are synthetic S3 and EC2 calls, not production telemetry.
   2. ghaw-samples (15 paired .md + .lock.yml): jobs, unpinned actions,
      toolset bloat, network defaults, id-token:write detection.
 
@@ -205,8 +206,16 @@ def main() -> int:
     lines.append("")
     lines.append(
         "_Deterministic end-to-end run over the offline datasets "
-        f"(evaluation instant {DEFAULT_NOW}). Timings are best-of-3 "
-        "wall-clock seconds on this machine._"
+        f"(evaluation instant {DEFAULT_NOW}). IAM evaluation, cut, and verification "
+        "times are single-run wall-clock measurements; graph query times are fastest-of-3 "
+        "(fastest-of-5 for shortest-path lookups) on this machine._"
+    )
+    lines.append("")
+    lines.append(
+        "The IAM benchmark creates two synthetic usage calls per principal "
+        "(S3 `GetObject` and EC2 `DescribeInstances`). These fixtures do not represent "
+        "production telemetry. The separate public stress benchmark uses zero usage "
+        "observations and measures zero-usage strict-cut behavior."
     )
     lines.append("")
 
@@ -275,8 +284,8 @@ def main() -> int:
     if iam["post_cut_paths"] == 0 and iam["verified"]:
         lines.append(
             f"✅ The rollback cut eliminated **all {iam['attack_paths']} attack "
-            "paths** across the playground while preserving observed usage, "
-            "and verification passed."
+            "paths** across the playground while preserving the synthetic usage "
+            "observations, and verification passed."
         )
     else:
         lines.append("❌ Cut did not fully sever the attack surface — investigate.")

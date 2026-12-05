@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import warnings
 from pathlib import Path
 from typing import Annotated
 
@@ -28,7 +29,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from leastcut.evaluator.iam_eval import evaluate_action, find_principal_escalations
+from leastcut.evaluator.iam_eval import find_principal_escalations
 from leastcut.evaluator.oidc_trust import evaluate_oidc_trust
 from leastcut.graph.actor import GraphActor
 from leastcut.graph.loader import load_environment
@@ -38,7 +39,7 @@ from leastcut.graph.queries import (
 )
 from leastcut.graph.schema import init_schema
 from leastcut.models import (
-    EvalRequest,
+    CutResult,
     IAMPrincipal,
     ObservedUsage,
     WorkflowSpec,
@@ -49,7 +50,7 @@ from leastcut.parsers.iam_json import parse_iam_authorization_details
 from leastcut.parsers.rules import load_pathfinding_rules
 from leastcut.parsers.terraform_hcl import parse_terraform_dir
 from leastcut.parsers.terraform_plan_json import parse_terraform_plan_json
-from leastcut.parsers.usage import parse_usage_jsonl
+from leastcut.parsers.usage import normalize_usage_targets, parse_usage_jsonl
 from leastcut.report.html_report import render_html_report
 from leastcut.report.pr_markdown import render_pr_markdown
 from leastcut.solver.patchgen import generate_patches
@@ -69,6 +70,18 @@ out = Console()
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _BEDROCK_PREFIXES = ("bedrock:", "agentcore:")
 _TF_VARS = {"aws_assume_role_arn": "arn:aws:iam::123456789012:role/attacker"}
+_DEFAULT_RULES_DIR = Path("data/rules/pathfinding")
+
+
+def _resolve_rules_dir(rules_dir: Path) -> Path:
+    requested = Path(rules_dir)
+    if requested.exists():
+        return requested
+    if requested == _DEFAULT_RULES_DIR:
+        bundled = Path(__file__).resolve().parent / "data" / "rules" / "pathfinding"
+        if bundled.exists():
+            return bundled
+    return requested
 
 
 # ---------------------------------------------------------------------------
@@ -77,9 +90,10 @@ _TF_VARS = {"aws_assume_role_arn": "arn:aws:iam::123456789012:role/attacker"}
 
 
 def _load_rules(rules_dir: Path):
-    rules = load_pathfinding_rules(Path(rules_dir), cloud="aws")
+    resolved = _resolve_rules_dir(rules_dir)
+    rules = load_pathfinding_rules(resolved, cloud="aws")
     if not rules:
-        err.print(f"[red]No escalation rules loaded from {rules_dir}[/red]")
+        err.print(f"[red]No escalation rules loaded from {resolved}[/red]")
         raise typer.Exit(code=2)
     return rules
 
@@ -125,7 +139,7 @@ def _load_principals(
         planned_principals, _ = parse_terraform_plan_json(Path(plan_json))
         principals.extend(planned_principals)
     elif tf_dir is not None:
-        ps, _ = parse_terraform_dir(Path(tf_dir), variables=_TF_VARS)
+        ps, _ = parse_terraform_dir(Path(tf_dir), variables=_TF_VARS, recursive=True)
         principals.extend(ps)
     if iam_json is not None:
         ps, _ = _load_iam_json_file(Path(iam_json))
@@ -135,12 +149,23 @@ def _load_principals(
 
 def _load_workflows(
     ghaw_dir: Path | None,
+    *,
+    recursive: bool = False,
 ) -> tuple[list[WorkflowSpec], dict[str, list]]:
     workflows: list[WorkflowSpec] = []
     lock_jobs: dict[str, list] = {}
     if ghaw_dir is None:
         return workflows, lock_jobs
-    for md_path in sorted(Path(ghaw_dir).glob("*.md")):
+    root = Path(ghaw_dir)
+    paths = root.rglob("*.md") if recursive else root.glob("*.md")
+    for md_path in sorted(paths):
+        if recursive and not (
+            md_path.parent == root
+            or
+            md_path.with_suffix(".lock.yml").is_file()
+            or ".github" in md_path.parts and "workflows" in md_path.parts
+        ):
+            continue
         wf = parse_ghaw_markdown(md_path)
         workflows.append(wf)
         lock_path = md_path.with_suffix(".lock.yml")
@@ -152,7 +177,72 @@ def _load_workflows(
 def _load_usage(usage: Path | None) -> list[ObservedUsage]:
     if usage is None:
         return []
-    return parse_usage_jsonl(Path(usage))
+    try:
+        return parse_usage_jsonl(Path(usage), strict=True)
+    except (OSError, ValueError, UnicodeError, EOFError) as exc:
+        err.print(f"[red]Could not load observed usage from {usage}: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+
+def _discover_project_inputs(
+    project_dir: Path,
+    tf_dir: Path | None,
+    ghaw_dir: Path | None,
+    plan_json: Path | None,
+) -> tuple[Path | None, Path | None, Path | None]:
+    """Fill absent source options from a project root without overriding explicit paths."""
+    root = Path(project_dir).resolve()
+    if not root.is_dir():
+        err.print(f"[red]Project path is not a directory: {root}[/red]")
+        raise typer.Exit(code=2)
+
+    auto_skip = {".git", ".terraform", ".venv", "venv", "node_modules", "vendor"}
+    if root == Path(__file__).resolve().parents[2]:
+        auto_skip.update({"data", "tests", "src", "benchmarks", "web"})
+    discovered_plans: list[Path] = []
+    discovered_tf_dirs: set[Path] = set()
+    discovered_workflow_dirs: set[Path] = set()
+    for current, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames if name not in auto_skip)
+        current_path = Path(current)
+        for filename in filenames:
+            source = current_path / filename
+            if filename in {"plan.json", "tfplan.json"}:
+                discovered_plans.append(source)
+            elif source.suffix == ".tf":
+                discovered_tf_dirs.add(current_path)
+            elif (
+                source.suffix == ".md"
+                and ".github" in current_path.parts
+                and "workflows" in current_path.parts
+            ) or (filename.endswith(".lock.yml") and current_path.name == "workflows"):
+                discovered_workflow_dirs.add(current_path)
+
+    if plan_json is None and tf_dir is None:
+        candidates = sorted(discovered_plans)
+        if len(candidates) == 1:
+            plan_json = candidates[0]
+        elif len(candidates) > 1:
+            err.print(f"[red]Multiple Terraform plans found under {root}; pass --plan-json.[/red]")
+            raise typer.Exit(code=2)
+
+    if tf_dir is None and plan_json is None and discovered_tf_dirs:
+        tf_dir = root
+
+    if ghaw_dir is None:
+        direct = root / ".github" / "workflows"
+        if direct.is_dir() and any(direct.glob("*.md")):
+            ghaw_dir = direct
+        elif any(root.glob("*.md")) and any(root.glob("*.lock.yml")):
+            ghaw_dir = root
+        else:
+            workflow_dirs = sorted(discovered_workflow_dirs)
+            if len(workflow_dirs) == 1:
+                ghaw_dir = workflow_dirs[0]
+            elif len(workflow_dirs) > 1:
+                err.print(f"[red]Multiple gh-aw workflow directories found under {root}; pass --ghaw-dir.[/red]")
+                raise typer.Exit(code=2)
+    return tf_dir, ghaw_dir, plan_json
 
 
 def _scan_state(
@@ -169,6 +259,153 @@ def _scan_state(
     workflows, lock_jobs = _load_workflows(ghaw_dir)
     usage = _load_usage(usage_path)
     return rules, principals, workflows, lock_jobs, usage
+
+
+def _collect_source_files(
+    tf_dir: Path | None,
+    ghaw_dir: Path | None,
+    iam_json: Path | None,
+) -> tuple[dict[Path, str], dict[Path, Path]]:
+    """Read source files and map each to an output-relative path."""
+    sources: dict[Path, str] = {}
+    relative: dict[Path, Path] = {}
+    roots = [Path(path).resolve() for path in (tf_dir, ghaw_dir) if path is not None]
+    roots.sort(key=lambda path: len(path.parts), reverse=True)
+
+    paths: set[Path] = set()
+    if tf_dir is not None:
+        paths.update(Path(tf_dir).rglob("*.tf"))
+    if ghaw_dir is not None:
+        workflow_paths = set(Path(ghaw_dir).rglob("*.md"))
+        paths.update(workflow_paths)
+        paths.update(Path(ghaw_dir).rglob("*.lock.yml"))
+    if iam_json is not None:
+        paths.add(Path(iam_json))
+
+    used_relatives: set[Path] = set()
+    for source in sorted(paths):
+        resolved = source.resolve()
+        source_root = next((root for root in roots if resolved.is_relative_to(root)), None)
+        if source_root is not None:
+            rel = resolved.relative_to(source_root)
+        elif iam_json is not None and resolved == Path(iam_json).resolve():
+            rel = Path(source.name)
+        else:
+            rel = Path(source.name)
+        if rel in used_relatives:
+            prefix = source_root.name if source_root is not None else "source"
+            rel = Path(prefix) / rel
+        used_relatives.add(rel)
+        sources[source] = source.read_text(encoding="utf-8")
+        relative[source] = rel
+    return sources, relative
+
+
+def _merge_principal_sources(principals: list[IAMPrincipal]) -> list[IAMPrincipal]:
+    """Merge duplicate IDs/ARNs across Terraform and IAM JSON inputs."""
+    merged: dict[str, IAMPrincipal] = {}
+    id_by_arn: dict[str, str] = {}
+    for principal in principals:
+        merge_id = id_by_arn.get(principal.arn, principal.id) if principal.arn else principal.id
+        existing = merged.get(merge_id)
+        if existing is None:
+            merged[principal.id] = principal
+            if principal.arn:
+                id_by_arn[principal.arn] = principal.id
+            continue
+        for field in ("attached_policies", "inline_policies"):
+            target = getattr(existing, field)
+            for policy in getattr(principal, field):
+                if all(policy.id != item.id for item in target):
+                    target.append(policy)
+        existing.tags.update(principal.tags)
+        if principal.assume_role_policy is not None:
+            existing.assume_role_policy = principal.assume_role_policy
+        if principal.permissions_boundary is not None:
+            existing.permissions_boundary = principal.permissions_boundary
+    return list(merged.values())
+
+
+def _verify_emitted_sources(
+    out_dir: Path,
+    sources: dict[Path, str],
+    relative_paths: dict[Path, Path],
+    iam_json: Path | None,
+    rules,
+    usages: list[ObservedUsage],
+    expected_principals: list[IAMPrincipal],
+    expected_workflows: list[WorkflowSpec],
+) -> object:
+    """Reparse the actual emitted source tree and verify its current state."""
+    principals: list[IAMPrincipal] = []
+    parser_diagnostics: list[str] = []
+    with warnings.catch_warnings(record=True) as emitted_warnings:
+        warnings.simplefilter("always")
+        if any(out_dir.rglob("*.tf")):
+            parsed, _ = parse_terraform_dir(out_dir, variables=_TF_VARS, recursive=True)
+            principals.extend(parsed)
+        if iam_json is not None:
+            relative = next(
+                (
+                    relative_paths[path]
+                    for path in sources
+                    if path.resolve() == Path(iam_json).resolve()
+                ),
+                None,
+            )
+            if relative is not None and (out_dir / relative).is_file():
+                parsed, _ = _load_iam_json_file(out_dir / relative)
+                principals.extend(parsed)
+        workflows, _ = _load_workflows(out_dir, recursive=True)
+    parser_diagnostics.extend(str(item.message) for item in emitted_warnings)
+
+    principals = _merge_principal_sources(principals)
+    missing_principals = [
+        principal.id
+        for principal in expected_principals
+        if not any(
+            emitted.arn == principal.arn and bool(principal.arn)
+            or emitted.id == principal.id
+            for emitted in principals
+        )
+        and len([
+            emitted
+            for emitted in principals
+            if emitted.kind == principal.kind and emitted.name == principal.name
+        ]) != 1
+    ]
+    emitted_workflow_ids = {workflow.id for workflow in workflows}
+    missing_workflows = [
+        workflow.id
+        for workflow in expected_workflows
+        if workflow.id not in emitted_workflow_ids
+    ]
+    report = verify_cut(
+        CutResult(),
+        principals,
+        rules,
+        usages,
+        original_workflows=workflows,
+        strict_usage_matching=True,
+    )
+    coverage_errors = [
+        f"Emitted source tree is missing analyzed principal: {principal_id}"
+        for principal_id in missing_principals
+    ] + [
+        f"Emitted source tree is missing analyzed workflow: {workflow_id}"
+        for workflow_id in missing_workflows
+    ] + [
+        f"Emitted source parser warning: {diagnostic}"
+        for diagnostic in parser_diagnostics
+    ]
+    if coverage_errors:
+        return report.model_copy(update={
+            "verified": False,
+            "rolled_back": True,
+            "reasons": report.reasons + coverage_errors,
+            "broken_usages": report.broken_usages + coverage_errors,
+        })
+    return report
 
 
 def _audit_findings(
@@ -297,8 +534,14 @@ def scan(
     fail_on_findings: Annotated[
         bool, typer.Option("--fail-on-findings", help="exit 1 when violations exist")
     ] = False,
+    project_dir: Annotated[
+        Path, typer.Argument(help="project root (auto-discovers Terraform, plans, and gh-aw)")
+    ] = Path("."),
 ) -> None:
     """Scan IAM + gh-aw sources for escalations, OIDC risks, and governance gaps."""
+    tf_dir, ghaw_dir, plan_json = _discover_project_inputs(
+        project_dir, tf_dir, ghaw_dir, plan_json
+    )
     rules, principals, workflows, lock_jobs, usages = _scan_state(
         rules_dir, tf_dir, iam_json, ghaw_dir, usage, plan_json
     )
@@ -374,8 +617,14 @@ def cut(
         Path | None, typer.Option(help="write HTML report to this path")
     ] = None,
     db: Annotated[str, typer.Option()] = ":memory:",
+    project_dir: Annotated[
+        Path, typer.Argument(help="project root (auto-discovers Terraform, plans, and gh-aw)")
+    ] = Path("."),
 ) -> None:
     """Run the full rollback-cut pipeline with a hard verification safety gate."""
+    tf_dir, ghaw_dir, plan_json = _discover_project_inputs(
+        project_dir, tf_dir, ghaw_dir, plan_json
+    )
     rules, principals, workflows, lock_jobs, usages = _scan_state(
         rules_dir, tf_dir, iam_json, ghaw_dir, usage, plan_json
     )
@@ -387,30 +636,27 @@ def cut(
         )
         raise typer.Exit(code=2)
 
+    try:
+        usages, _ = normalize_usage_targets(
+            usages, principals, workflows, strict=True
+        )
+    except ValueError as exc:
+        err.print(f"[red]Strict usage matching failed: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
     attack_paths = find_attack_paths(
         principals, rules, workflows, now_iso=DEFAULT_NOW
     )
 
     cut_result = compute_rollback_cut(principals, rules, usages, workflows, strict=strict)
     report = verify_cut(
-        cut_result, principals, rules, usages, original_workflows=workflows
+        cut_result,
+        principals,
+        rules,
+        usages,
+        original_workflows=workflows,
+        strict_usage_matching=True,
     )
-
-    t = Table(title="Cut Result")
-    t.add_column("Metric")
-    t.add_column("Value")
-    t.add_row("Attack paths (pre-cut)", str(len(attack_paths)))
-    t.add_row("Remaining paths", str(len(report.remaining_attack_paths)))
-    t.add_row("Cut actions", str(len(cut_result.actions)))
-    t.add_row("Total cost", f"{cut_result.total_cost:g}")
-    t.add_row(
-        "Verification",
-        "verified" if report.verified else "ROLLED BACK / NOT VERIFIED",
-    )
-    t.add_row("Broken usages", str(len(report.broken_usages)))
-    t.add_row("Strict mode", "enabled" if strict else "disabled")
-    t.add_row("Unsatisfied pre-cut usage", str(len(cut_result.unsatisfied_usages)))
-    out.print(t)
 
     if cut_result.unsatisfied_usages:
         err.print(
@@ -427,6 +673,13 @@ def cut(
 
     # ── SAFETY GATE: never write patched files on unverified cuts ──
     if not report.verified:
+        failed = Table(title="Cut Result")
+        failed.add_column("Metric")
+        failed.add_column("Value")
+        failed.add_row("Verification", "ROLLED BACK / NOT VERIFIED")
+        failed.add_row("Strict mode", "enabled" if strict else "disabled")
+        failed.add_row("Broken usages", str(len(report.broken_usages)))
+        out.print(failed)
         err.print(
             "[red]SAFETY GATE: verify_cut returned verified=False — "
             "refusing to write patched files.[/red]"
@@ -446,23 +699,67 @@ def cut(
             )
         raise typer.Exit(code=1)
 
-    original_files: dict[Path, str] = {}
-    if tf_dir is not None:
-        for tf_path in sorted(Path(tf_dir).glob("*.tf")):
-            original_files[tf_path] = tf_path.read_text()
-    if ghaw_dir is not None:
-        for md_path in sorted(Path(ghaw_dir).glob("*.md")):
-            original_files[md_path] = md_path.read_text()
-
-    patches = generate_patches(cut_result, original_files)
+    original_files, relative_paths = _collect_source_files(tf_dir, ghaw_dir, iam_json)
+    try:
+        patches = generate_patches(cut_result, original_files, principals)
+    except (TypeError, ValueError, KeyError) as exc:
+        err.print(f"[red]Could not safely serialize the cut actions: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
     if out_dir is not None:
         out_dir = Path(out_dir)
+        if out_dir.exists() and any(out_dir.iterdir()):
+            err.print(f"[red]Output directory must be empty: {out_dir}[/red]")
+            raise typer.Exit(code=2)
         out_dir.mkdir(parents=True, exist_ok=True)
-        for src, text in patches.items():
-            dest = out_dir / src.name
-            dest.write_text(text)
-        out.print(f"[green]Wrote {len(patches)} patched file(s) to {out_dir}[/green]")
+        if not original_files:
+            err.print(
+                "[red]No Terraform, gh-aw, or IAM JSON source files were available "
+                "to emit and verify.[/red]"
+            )
+            raise typer.Exit(code=2)
+        for src, original_text in original_files.items():
+            dest = out_dir / relative_paths[src]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(patches.get(src, original_text), encoding="utf-8")
+        report = _verify_emitted_sources(
+            out_dir,
+            original_files,
+            relative_paths,
+            iam_json,
+            rules,
+            usages,
+            principals,
+            workflows,
+        )
+        if not report.verified:
+            err.print(
+                "[red]SAFETY GATE: emitted files failed re-parse verification; "
+                "the output was written but is not verified.[/red]"
+            )
+            for reason in report.reasons:
+                err.print(f"[red]  • {reason}[/red]")
+        else:
+            out.print(f"[green]Wrote and re-verified {len(patches)} patched file(s) to {out_dir}[/green]")
+
+    t = Table(title="Cut Result")
+    t.add_column("Metric")
+    t.add_column("Value")
+    t.add_row("Attack paths (pre-cut)", str(len(attack_paths)))
+    t.add_row("Remaining paths", str(len(report.remaining_attack_paths)))
+    t.add_row("Cut actions", str(len(cut_result.actions)))
+    t.add_row("Total cost", f"{cut_result.total_cost:g}")
+    t.add_row(
+        "Verification",
+        "verified" if report.verified else "ROLLED BACK / NOT VERIFIED",
+    )
+    t.add_row("Broken usages", str(len(report.broken_usages)))
+    t.add_row("Strict mode", "enabled" if strict else "disabled")
+    t.add_row("Unsatisfied pre-cut usage", str(len(cut_result.unsatisfied_usages)))
+    out.print(t)
+
+    if not report.verified:
+        raise typer.Exit(code=1)
 
     if pr_md is not None:
         pr_md.parent.mkdir(parents=True, exist_ok=True)
@@ -525,6 +822,7 @@ def verify(
 
     if plan_json is not None:
         principals, _ = parse_terraform_plan_json(Path(plan_json))
+        workflows: list[WorkflowSpec] = []
         target = None
     else:
         target = Path(target)
@@ -546,58 +844,74 @@ def verify(
         return
 
     if plan_json is None:
-        principals, _ = (
-            parse_terraform_dir(target, variables=_TF_VARS)
-            if target is not None and target.is_dir()
-            else _load_iam_json_file(target)
-        )
-
-    escalations: list[tuple] = []
-    for p in principals:
-        for r in find_principal_escalations(p, rules, now_iso=DEFAULT_NOW):
-            escalations.append((p, r))
-
-    broken: list[str] = []
-    for u in usages:
-        p = next((x for x in principals if x.id == u.principal_or_workflow_id), None)
-        if p is None:
-            continue
-        for action, resource in u.iam_calls:
-            req = EvalRequest(principal_id=p.id, action=action, resource=resource)
-            if not evaluate_action(p, req, now_iso=DEFAULT_NOW).allowed:
-                broken.append(f"{p.id}: {action} on {resource}")
-
-    # FinOps: Bedrock/AgentCore principals must carry a valid owner tag
-    finops_missing: list[str] = []
-    for p in principals:
-        has_bedrock = False
-        for pol in list(p.attached_policies) + list(p.inline_policies):
-            for stmt in pol.statements:
-                if stmt.effect != "Allow":
+        principals = []
+        workflows = []
+        if target is not None and target.is_dir():
+            principals, _ = parse_terraform_dir(
+                target, variables=_TF_VARS, recursive=True
+            )
+            workflows, _ = _load_workflows(target, recursive=True)
+            for json_path in sorted(target.rglob("*.json")):
+                try:
+                    document = json.loads(json_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeError):
                     continue
-                for act in stmt.actions:
-                    if (
-                        any(act.lower().startswith(x) for x in _BEDROCK_PREFIXES)
-                        or act == "*"
-                    ):
-                        has_bedrock = True
-        if has_bedrock and not _EMAIL_RE.fullmatch((p.tags or {}).get("owner", "")):
-            finops_missing.append(p.id)
+                if isinstance(document, dict) and any(
+                    key in document
+                    for key in ("UserDetailList", "RoleDetailList", "GroupDetailList")
+                ):
+                    parsed, _ = parse_iam_authorization_details(document)
+                    principals.extend(parsed)
+            principals = _merge_principal_sources(principals)
+        else:
+            principals, _ = _load_iam_json_file(target)
+            workflows = []
+
+    if not principals and not workflows:
+        err.print("[red]No principals or workflows found in the verification target.[/red]")
+        raise typer.Exit(code=2)
+
+    try:
+        usages, _ = normalize_usage_targets(usages, principals, workflows, strict=True)
+    except ValueError as exc:
+        err.print(f"[red]Strict usage matching failed: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    report = verify_cut(
+        CutResult(),
+        principals,
+        rules,
+        usages,
+        original_workflows=workflows,
+        strict_usage_matching=True,
+    )
+    finops_missing = [
+        reason for reason in report.reasons if reason.startswith("FinOps:")
+    ]
 
     t = Table(title="Verification")
     t.add_column("Check")
     t.add_column("Result")
     t.add_row("Principals", str(len(principals)))
-    t.add_row("Escalations", str(len(escalations)) + (" ❌" if escalations else " ✅"))
-    t.add_row("Broken usages", str(len(broken)) + (" ❌" if broken else " ✅"))
+    t.add_row(
+        "Escalations",
+        str(len(report.remaining_attack_paths))
+        + (" ❌" if report.remaining_attack_paths else " ✅"),
+    )
+    t.add_row(
+        "Broken usages",
+        str(len(report.broken_usages)) + (" ❌" if report.broken_usages else " ✅"),
+    )
     t.add_row(
         "Missing owner tags",
         str(len(finops_missing)) + (" ❌" if finops_missing else " ✅"),
     )
     out.print(t)
 
-    if escalations or broken or finops_missing:
+    if not report.verified:
         err.print("[red]Verification FAILED.[/red]")
+        for reason in report.reasons:
+            err.print(f"[red]  • {reason}[/red]")
         raise typer.Exit(code=1)
     out.print(
         "[green]Verified: 0 escalations, usages preserved, owner tags present.[/green]"
@@ -897,24 +1211,39 @@ def serve(
     ghaw_dir: Annotated[Path | None, typer.Option(help="gh-aw directory")] = None,
     rules_dir: Annotated[Path, typer.Option()] = Path("data/rules/pathfinding"),
     usage: Annotated[Path | None, typer.Option(help="observed-usage JSONL")] = None,
+    plan_json: Annotated[
+        Path | None,
+        typer.Option(help="terraform show -json plan file (resolved modules/resources)"),
+    ] = None,
     db: Annotated[
         str,
         typer.Option(help="RelateDB path (:memory: or a .rl file to persist)"),
     ] = ":memory:",
     host: Annotated[str, typer.Option(help="bind host")] = "127.0.0.1",
     port: Annotated[int, typer.Option(help="bind port")] = 8000,
+    project_dir: Annotated[
+        Path, typer.Argument(help="project root (auto-discovers Terraform, plans, and gh-aw)")
+    ] = Path("."),
 ) -> None:
     """Serve the interactive web explorer (offline, zero-CDN)."""
     import uvicorn
 
     from leastcut.web.server import create_app
 
+    tf_dir, ghaw_dir, plan_json = _discover_project_inputs(
+        project_dir, tf_dir, ghaw_dir, plan_json
+    )
+    if usage is not None:
+        _load_usage(usage)
+    rules_path = _resolve_rules_dir(Path(rules_dir))
+
     web_app = create_app(
         tf_dir=str(tf_dir) if tf_dir else None,
         ghaw_dir=str(ghaw_dir) if ghaw_dir else None,
-        rules_dir=str(rules_dir),
+        rules_dir=str(rules_path),
         usage=str(usage) if usage else None,
         db=db,
+        plan_json=str(plan_json) if plan_json else None,
     )
     out.print(
         f"[green]LeastCut explorer on http://{host}:{port} "

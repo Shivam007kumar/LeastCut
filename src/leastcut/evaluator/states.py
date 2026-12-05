@@ -91,7 +91,7 @@ def _trust_statement_matches(
         return False
     ctx: dict[str, str] = {"aws:PrincipalArn": caller_arn}
     return not trust_stmt.conditions or _eval_condition_block(
-        trust_stmt.conditions, ctx, now_iso
+        trust_stmt.conditions, ctx, now_iso, effect=effect
     )
 
 

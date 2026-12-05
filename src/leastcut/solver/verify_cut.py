@@ -1,24 +1,10 @@
-"""
-Cut verification: confirms a CutResult is both sound and usage-preserving.
-
-ANTI-TAMPER RULE: the escalation check ALWAYS re-applies cut.actions onto a
-fresh copy of original_principals to derive the post-cut state. It NEVER
-trusts the pre-baked cut.modified_policies for escalation — dropping or
-emptying cut.actions (adversarial mutant) must be detected even when
-modified_policies are intact.
-
-The usage-preservation and FinOps checks use the modified_policies-replaced
-state (oracle-compatible: the oracle verifies usage the same way), so an
-over-aggressive modified_policies that denies an observed action is caught.
-When modified_policies is empty (mutant), the action-applied state is used
-instead — an empty mutant then fails on both escalation and usage.
-"""
+"""Verify cuts from one canonical state derived by applying their actions."""
 
 from __future__ import annotations
 
 import re
 
-from leastcut.evaluator.iam_eval import check_escalation_rule, evaluate_action
+from leastcut.evaluator.iam_eval import evaluate_action
 from leastcut.models import (
     AttackPath,
     CutResult,
@@ -29,7 +15,9 @@ from leastcut.models import (
     VerificationReport,
     WorkflowSpec,
 )
+from leastcut.parsers.usage import normalize_usage_targets
 from leastcut.solver.diff import apply_all_cut_actions
+from leastcut.solver.pathfinder import find_attack_paths
 from leastcut.solver.rollback_cut import DEFAULT_NOW
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -37,14 +25,24 @@ _BEDROCK_PREFIXES = ("bedrock:", "agentcore:")
 
 
 def _has_bedrock_permission(principal: IAMPrincipal) -> bool:
-    for pol in list(principal.attached_policies) + list(principal.inline_policies):
-        for stmt in pol.statements:
-            if stmt.effect != "Allow":
+    for policy in principal.attached_policies + principal.inline_policies:
+        for statement in policy.statements:
+            if statement.effect != "Allow":
                 continue
-            for act in stmt.actions:
-                if any(act.lower().startswith(p) for p in _BEDROCK_PREFIXES) or act == "*":
-                    return True
+            if any(
+                action == "*" or action.lower().startswith(_BEDROCK_PREFIXES)
+                for action in statement.actions
+            ):
+                return True
     return False
+
+
+def _policy_map(principals: list[IAMPrincipal]):
+    return {
+        policy.id: policy
+        for principal in principals
+        for policy in principal.attached_policies + principal.inline_policies
+    }
 
 
 def verify_cut(
@@ -53,149 +51,124 @@ def verify_cut(
     rules: list[EscalationRule],
     usages: list[ObservedUsage],
     original_workflows: list[WorkflowSpec] | None = None,
+    *,
+    strict_usage_matching: bool = False,
 ) -> VerificationReport:
+    """Check escalation, usage, and metadata against action-applied state only.
+
+    Cached ``modified_policies`` and ``modified_workflows`` are checked for
+    consistency as a tamper signal; they never replace the state derived from
+    ``cut.actions``.
     """
-    Verify a CutResult is sound (0 escalations) and usage-preserving.
-    """
-    wfs = list(original_workflows or [])
-
-    # ── State A: action-applied (anti-tamper) ─────────────────────────────
-    action_principals, action_workflows = apply_all_cut_actions(
-        original_principals, wfs, cut.actions
-    )
-
-    # ── State B: modified_policies-replaced (oracle-compatible) ───────────
-    if cut.modified_policies:
-        modified_policy_map = {pol.id: pol for pol in cut.modified_policies}
-        usage_principals = []
-        for p in original_principals:
-            new_attached = [
-                modified_policy_map.get(pol.id, pol)
-                for pol in p.attached_policies
-            ]
-            new_inline = [
-                modified_policy_map.get(pol.id, pol)
-                for pol in p.inline_policies
-            ]
-            # Attach LeastCut grant policies (usage fulfillment for
-            # principals that had no policies of their own).
-            grant_pol = modified_policy_map.get(f"leastcut-grants-{p.id}")
-            if grant_pol is not None:
-                new_inline = list(new_inline) + [grant_pol]
-            usage_principals.append(
-                p.model_copy(update={
-                    "attached_policies": new_attached,
-                    "inline_policies": new_inline,
-                })
-            )
-    else:
-        usage_principals = action_principals
-
-    if cut.modified_workflows:
-        modified_wf_map = {wf.id: wf for wf in cut.modified_workflows}
-        usage_workflows = [
-            modified_wf_map.get(wf.id, wf) for wf in wfs
-        ]
-    else:
-        usage_workflows = action_workflows
-
+    workflows = list(original_workflows or [])
     reasons: list[str] = []
-    remaining_paths: list[AttackPath] = []
     broken: list[str] = []
+    try:
+        principals_after, workflows_after = apply_all_cut_actions(
+            original_principals, workflows, cut.actions
+        )
+    except (TypeError, ValueError, KeyError) as exc:
+        principals_after = list(original_principals)
+        workflows_after = list(workflows)
+        message = f"Cut actions could not be applied: {exc}"
+        reasons.append(message)
+        broken.append(message)
 
-    # ── Escalation check (action-applied state) ───────────────────────────
-    for p in action_principals:
-        for r in rules:
-            if check_escalation_rule(p, r, now_iso=DEFAULT_NOW):
-                reasons.append(
-                    f"Escalation survived cut: principal={p.id}, rule={r.id}"
-                )
-                remaining_paths.append(AttackPath(
-                    source=p.id,
-                    target=r.id,
-                    hops=1,
-                    path_nodes=[p.id],
-                    path_type="direct",
-                    rule_ids=[r.id],
-                ))
+    # A cached policy/workflow view is only an assertion about the actions. A
+    # stale or fabricated view is a verification failure, never source state.
+    action_policies = _policy_map(principals_after)
+    seen_modified: dict[str, object] = {}
+    for policy in cut.modified_policies:
+        canonical = action_policies.get(policy.id)
+        if canonical is None or canonical.statements != policy.statements:
+            message = f"Modified policy conflicts with action-derived state: {policy.id}"
+            reasons.append(message)
+            broken.append(message)
+        previous = seen_modified.get(policy.id)
+        if previous is not None and previous != policy.statements:
+            message = f"Conflicting modified policy entries: {policy.id}"
+            reasons.append(message)
+            broken.append(message)
+        seen_modified[policy.id] = policy.statements
 
-    # ── Usage check (modified-policies state) ─────────────────────────────
-    p_map = {p.id: p for p in usage_principals}
-    wf_map = {w.id: w for w in usage_workflows}
+    action_workflow_map = {workflow.id: workflow for workflow in workflows_after}
+    for workflow in cut.modified_workflows:
+        if action_workflow_map.get(workflow.id) != workflow:
+            message = f"Modified workflow conflicts with action-derived state: {workflow.id}"
+            reasons.append(message)
+            broken.append(message)
 
-    for usage in usages:
-        p = p_map.get(usage.principal_or_workflow_id)
-        if p is not None:
+    normalized_usages, unresolved = normalize_usage_targets(
+        usages, principals_after, workflows_after, strict=False
+    )
+    if strict_usage_matching:
+        for usage_id in unresolved:
+            message = f"Usage could not be matched to a principal or workflow: {usage_id}"
+            reasons.append(message)
+            broken.append(message)
+
+    remaining_paths: list[AttackPath] = find_attack_paths(
+        principals_after,
+        rules,
+        workflows_after,
+        now_iso=DEFAULT_NOW,
+    )
+    for path in remaining_paths:
+        reasons.append(
+            f"Escalation path survived cut: source={path.source}, "
+            f"rule={path.target}, type={path.path_type}"
+        )
+
+    principal_map = {principal.id: principal for principal in principals_after}
+    workflow_map = {workflow.id: workflow for workflow in workflows_after}
+    for usage in normalized_usages:
+        principal = principal_map.get(usage.principal_or_workflow_id)
+        if principal is not None:
             for action, resource in usage.iam_calls:
-                req = EvalRequest(
-                    principal_id=p.id, action=action, resource=resource
+                decision = evaluate_action(
+                    principal,
+                    EvalRequest(
+                        principal_id=principal.id, action=action, resource=resource
+                    ),
+                    now_iso=DEFAULT_NOW,
                 )
-                decision = evaluate_action(p, req)
                 if not decision.allowed:
-                    msg = (
-                        f"Usage broken: principal={p.id}, "
+                    message = (
+                        f"Usage broken: principal={principal.id}, "
                         f"action={action}, resource={resource}"
                     )
-                    broken.append(msg)
-                    reasons.append(msg)
+                    broken.append(message)
+                    reasons.append(message)
 
-        wf = wf_map.get(usage.principal_or_workflow_id)
-        if wf is not None:
+        workflow = workflow_map.get(usage.principal_or_workflow_id)
+        if workflow is not None:
             for tool in usage.tools_used:
-                covered = tool in wf.toolsets or (
-                    wf.bash_allowed is True
-                    or (isinstance(wf.bash_allowed, list) and "*" in wf.bash_allowed)
+                allowed = tool in workflow.toolsets or workflow.bash_allowed is True or (
+                    isinstance(workflow.bash_allowed, list) and "*" in workflow.bash_allowed
                 )
-                if not covered:
-                    msg = (
-                        f"Workflow usage broken: wf={wf.id}, tool={tool} "
-                        f"not in toolsets={wf.toolsets} and bash_allowed={wf.bash_allowed}"
-                    )
-                    broken.append(msg)
-                    reasons.append(msg)
+                if not allowed:
+                    message = f"Workflow usage broken: wf={workflow.id}, tool={tool}"
+                    broken.append(message)
+                    reasons.append(message)
             for domain in usage.domains_used:
-                if domain not in wf.network_allowed:
-                    msg = (
-                        f"Workflow usage broken: wf={wf.id}, domain={domain} "
-                        f"not in network_allowed={wf.network_allowed}"
-                    )
-                    broken.append(msg)
-                    reasons.append(msg)
+                if domain not in workflow.network_allowed:
+                    message = f"Workflow usage broken: wf={workflow.id}, domain={domain}"
+                    broken.append(message)
+                    reasons.append(message)
 
-    # ── FinOps owner-tag check (usage state) ──────────────────────────────
-    add_owner_tag_targets = {
-        a.target_id: a
-        for a in (cut.actions or [])
-        if a.action_type == "add_owner_tag"
-    }
-    for p in usage_principals:
-        if not _has_bedrock_permission(p):
+    for principal in principals_after:
+        if not _has_bedrock_permission(principal):
             continue
-        owner_tag = (p.tags or {}).get("owner", "")
-        has_valid_tag = bool(_EMAIL_RE.fullmatch(owner_tag))
-        has_cut_action = p.id in add_owner_tag_targets
-        email_in_cut = (
-            bool(_EMAIL_RE.fullmatch(
-                str(add_owner_tag_targets[p.id].details.get("owner", ""))
-            ))
-            if has_cut_action
-            else False
-        )
-        if not (has_valid_tag or email_in_cut):
-            msg = (
-                f"FinOps: principal={p.id} invokes Bedrock/AgentCore but has no valid "
-                f"owner email tag and no add_owner_tag CutAction with a valid email"
-            )
-            broken.append(msg)
-            reasons.append(msg)
+        if not _EMAIL_RE.fullmatch((principal.tags or {}).get("owner", "")):
+            message = f"FinOps: principal={principal.id} has no valid owner email tag"
+            broken.append(message)
+            reasons.append(message)
 
-    verified = len(reasons) == 0
-    rolled_back = not verified
-
+    verified = not reasons
     return VerificationReport(
         verified=verified,
         remaining_attack_paths=remaining_paths,
         broken_usages=broken,
         reasons=reasons,
-        rolled_back=rolled_back,
+        rolled_back=not verified,
     )

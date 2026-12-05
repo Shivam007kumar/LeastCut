@@ -73,7 +73,7 @@ class GraphActor:
         self._db_path = str(db_path)
         self._queue: queue.Queue = queue.Queue()
         self._closed = False
-        self._close_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._worker, name=f"GraphActor({self._db_path})", daemon=True
         )
@@ -112,10 +112,13 @@ class GraphActor:
                 reply.put((None, exc))
 
     def _call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        if self._closed:
-            raise RuntimeError("GraphActor is closed")
         reply: queue.Queue = queue.Queue()
-        self._queue.put((fn, args, kwargs, reply))
+        # Serialize the closed check and enqueue with close() so the sentinel
+        # can never overtake a request whose caller is waiting for a reply.
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("GraphActor is closed")
+            self._queue.put((fn, args, kwargs, reply))
         result, exc = reply.get()
         if exc is not None:
             raise exc
@@ -161,11 +164,11 @@ class GraphActor:
 
         Safe to call multiple times.
         """
-        with self._close_lock:
+        with self._state_lock:
             if self._closed:
                 return
             self._closed = True
-        self._queue.put(None)
+            self._queue.put(None)
         self._thread.join(timeout=30)
 
     # -- context manager ---------------------------------------------------

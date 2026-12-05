@@ -1,4 +1,4 @@
-"""Minimum-cost rollback cut solver.
+"""Deterministic weighted rollback-cut heuristic (hitting-set style).
 
 `compute_rollback_cut(..., strict=False)` retains the legacy grant-list
 replacement behavior for compatibility. Production CLI calls use
@@ -10,7 +10,8 @@ preserves originally allowed usage; the CLI writes patches only on success.
 Both modes trim unused workflow toolsets and network domains and flag
 Bedrock/AgentCore principals without a valid owner email tag. Cut effects are
 represented by actions so `verify_cut` re-derives post-cut state instead of
-trusting cached modified policies.
+trusting cached modified policies. The current deterministic heuristic does
+not claim a globally minimum-cost solution.
 """
 
 from __future__ import annotations

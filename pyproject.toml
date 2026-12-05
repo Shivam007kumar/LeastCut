@@ -40,6 +40,9 @@ leastcut = "leastcut.cli:app"
 [tool.hatch.build.targets.wheel]
 packages = ["src/leastcut"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"web" = "leastcut/web_static"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

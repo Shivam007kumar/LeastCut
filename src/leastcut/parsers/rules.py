@@ -8,6 +8,7 @@ Schema version: 1.8.1 (DataDog/pathfinding.cloud)
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import yaml
@@ -136,14 +137,24 @@ def _infer_passed_to_service(
 
 
 def _load_yaml_file(path: Path) -> dict | None:
-    """Load a YAML file, returning None on parse error."""
+    """Load a YAML rule and emit a diagnostic instead of hiding bad inputs."""
     try:
         text = path.read_text(encoding="utf-8")
         data = yaml.safe_load(text)
         if not isinstance(data, dict):
+            warnings.warn(
+                f"Rule file {path} does not contain a YAML mapping",
+                UserWarning,
+                stacklevel=2,
+            )
             return None
         return data
-    except Exception:  # noqa: BLE001
+    except (OSError, yaml.YAMLError) as exc:
+        warnings.warn(
+            f"Could not load rule file {path}: {exc}",
+            UserWarning,
+            stacklevel=2,
+        )
         return None
 
 
@@ -154,6 +165,11 @@ def _build_rule(data: dict, source_path: Path) -> EscalationRule | None:
     """
     rule_id = data.get("id", "")
     if not rule_id:
+        warnings.warn(
+            f"Rule file {source_path} is missing its id field",
+            UserWarning,
+            stacklevel=2,
+        )
         return None
 
     name = data.get("name", rule_id)
@@ -232,7 +248,15 @@ def load_pathfinding_rules(
         if data is None:
             continue
 
-        rule = _build_rule(data, yaml_path)
+        try:
+            rule = _build_rule(data, yaml_path)
+        except (TypeError, ValueError) as exc:
+            warnings.warn(
+                f"Could not build escalation rule from {yaml_path}: {exc}",
+                UserWarning,
+                stacklevel=2,
+            )
+            continue
         if rule is None:
             continue
 

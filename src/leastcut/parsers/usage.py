@@ -8,13 +8,81 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 from pathlib import Path
 from typing import Any, TextIO
 
-from leastcut.models import ObservedUsage
+from leastcut.models import IAMPrincipal, ObservedUsage, WorkflowSpec
+
+_ASSUMED_ROLE_ARN_RE = re.compile(
+    r"^arn:(?P<partition>[^:]+):sts::(?P<account>\d{12}):assumed-role/(?P<role>.+?)/[^/]+$"
+)
 
 
-def _cloudtrail_record_to_usage(record: dict) -> ObservedUsage | None:
+def normalize_assumed_role_arn(arn: str) -> str:
+    """Convert an STS assumed-role session ARN to its IAM role ARN."""
+    match = _ASSUMED_ROLE_ARN_RE.fullmatch(arn)
+    if not match:
+        return arn
+    return (
+        f"arn:{match.group('partition')}:iam::{match.group('account')}:"
+        f"role/{match.group('role')}"
+    )
+
+
+def _role_name_from_arn(arn: str) -> str:
+    normalized = normalize_assumed_role_arn(arn)
+    marker = ":role/"
+    return normalized.rsplit(marker, 1)[-1].rsplit("/", 1)[-1] if marker in normalized else ""
+
+
+def normalize_usage_targets(
+    usages: list[ObservedUsage],
+    principals: list[IAMPrincipal],
+    workflows: list[WorkflowSpec],
+    *,
+    strict: bool = False,
+) -> tuple[list[ObservedUsage], list[str]]:
+    """Resolve usage IDs to loaded principal/workflow IDs without guessing collisions."""
+    aliases: dict[str, set[str]] = {}
+    for principal in principals:
+        candidates = {principal.id, principal.name, principal.arn}
+        if principal.kind == "role":
+            candidates.add(_role_name_from_arn(principal.arn))
+        for alias in candidates:
+            if alias:
+                aliases.setdefault(alias, set()).add(principal.id)
+    for workflow in workflows:
+        for alias in {workflow.id, workflow.name, Path(workflow.source_path).stem if workflow.source_path else ""}:
+            if alias:
+                aliases.setdefault(alias, set()).add(workflow.id)
+
+    normalized: list[ObservedUsage] = []
+    unresolved: list[str] = []
+    for usage in usages:
+        raw_id = usage.principal_or_workflow_id
+        candidate_aliases = {raw_id, normalize_assumed_role_arn(raw_id)}
+        role_name = _role_name_from_arn(raw_id)
+        if role_name:
+            candidate_aliases.add(role_name)
+        matches = set().union(*(aliases.get(alias, set()) for alias in candidate_aliases))
+        if len(matches) != 1:
+            if usage.iam_calls or usage.tools_used or usage.domains_used or usage.owner:
+                unresolved.append(raw_id)
+            normalized.append(usage)
+            continue
+        target = next(iter(matches))
+        normalized.append(
+            usage.model_copy(update={"principal_or_workflow_id": target}, deep=True)
+        )
+    unresolved = list(dict.fromkeys(unresolved))
+    if strict and unresolved:
+        joined = ", ".join(unresolved)
+        raise ValueError(f"Usage references unknown or ambiguous principals/workflows: {joined}")
+    return normalized, unresolved
+
+
+def _cloudtrail_record_to_usages(record: dict) -> list[ObservedUsage]:
     """
     Convert a single CloudTrail event record to an ObservedUsage.
 
@@ -25,43 +93,61 @@ def _cloudtrail_record_to_usage(record: dict) -> ObservedUsage | None:
     - resources: list of {ARN, accountId, type}
     """
     if not isinstance(record, dict):
-        return None
+        return []
 
     # Derive principal ID
     user_identity = record.get("userIdentity", {})
     principal_id = ""
     if isinstance(user_identity, dict):
+        session_context = user_identity.get("sessionContext")
+        issuer = session_context.get("sessionIssuer") if isinstance(session_context, dict) else None
+        issuer_arn = issuer.get("arn") if isinstance(issuer, dict) else None
+        identity_arn = str(user_identity.get("arn") or "")
         principal_id = (
-            user_identity.get("userName")
-            or user_identity.get("arn")
+            issuer_arn
+            or normalize_assumed_role_arn(identity_arn)
+            or user_identity.get("userName")
             or user_identity.get("principalId")
             or ""
         )
 
     if not principal_id:
-        return None
+        return []
 
     # Build action string from eventSource + eventName
-    event_source = record.get("eventSource", "")
-    event_name = record.get("eventName", "")
+    event_source = str(record.get("eventSource") or "")
+    event_name = str(record.get("eventName") or "")
     if not event_name:
-        return None
+        return []
 
     service = event_source.replace(".amazonaws.com", "")
     action = f"{service}:{event_name}" if service else event_name
 
     # Determine resource
     resources_list = record.get("resources")
-    resource_arn = "*"
+    resource_arns: list[str] = []
     if isinstance(resources_list, list) and resources_list:
-        first = resources_list[0]
-        if isinstance(first, dict):
-            resource_arn = first.get("ARN") or first.get("arn") or "*"
+        for resource in resources_list:
+            if isinstance(resource, dict):
+                arn = resource.get("ARN") or resource.get("arn")
+                if arn:
+                    resource_arns.append(str(arn))
+    if not resource_arns:
+        resource_arns = ["*"]
 
-    return ObservedUsage(
-        principal_or_workflow_id=principal_id,
-        iam_calls=[(action, resource_arn)],
-    )
+    return [
+        ObservedUsage(
+            principal_or_workflow_id=str(principal_id),
+            iam_calls=[(action, resource_arn)],
+        )
+        for resource_arn in dict.fromkeys(resource_arns)
+    ]
+
+
+def _cloudtrail_record_to_usage(record: dict) -> ObservedUsage | None:
+    """Backward-compatible helper returning the first resource record."""
+    usages = _cloudtrail_record_to_usages(record)
+    return usages[0] if usages else None
 
 
 def _merge_usages(usages: list[ObservedUsage]) -> list[ObservedUsage]:
@@ -105,12 +191,12 @@ def _record_to_usage(record: dict) -> list[ObservedUsage]:
         return [
             usage
             for item in record["Records"]
-            if (usage := _cloudtrail_record_to_usage(item)) is not None
+            for usage in _cloudtrail_record_to_usages(item)
         ]
 
-    cloudtrail_usage = _cloudtrail_record_to_usage(record)
-    if cloudtrail_usage is not None:
-        return [cloudtrail_usage]
+    cloudtrail_usages = _cloudtrail_record_to_usages(record)
+    if cloudtrail_usages:
+        return cloudtrail_usages
 
     workflow_id = record.get("workflow_id")
     if workflow_id:
@@ -319,14 +405,12 @@ def parse_cloudtrail_records(data: dict | list) -> list[ObservedUsage]:
 
     raw_usages: list[ObservedUsage] = []
     for record in records:
-        u = _cloudtrail_record_to_usage(record)
-        if u is not None:
-            raw_usages.append(u)
+        raw_usages.extend(_cloudtrail_record_to_usages(record))
 
     return _merge_usages(raw_usages)
 
 
-def parse_usage_jsonl(path: Path) -> list[ObservedUsage]:
+def parse_usage_jsonl(path: Path, *, strict: bool = True) -> list[ObservedUsage]:
     """
     Parse a JSONL file (one JSON object per line) into ObservedUsage records.
 
@@ -336,22 +420,31 @@ def parse_usage_jsonl(path: Path) -> list[ObservedUsage]:
     """
     path_obj = Path(path)
     if not path_obj.exists():
-        return []
+        raise FileNotFoundError(path_obj)
     json_lines = path_obj.name.lower().endswith((".jsonl", ".ndjson", ".jsonl.gz", ".ndjson.gz"))
     merged: dict[str, ObservedUsage] = {}
 
     if json_lines:
         with _open_text(path_obj) as stream:
-            for line in stream:
+            for line_number, line in enumerate(stream, start=1):
                 if not line.strip():
                     continue
                 try:
                     record = json.loads(line)
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as exc:
+                    if strict:
+                        raise ValueError(
+                            f"Malformed JSON in {path_obj} at line {line_number}: {exc.msg}"
+                        ) from exc
                     continue
-                if isinstance(record, dict):
-                    for usage in _record_to_usage(record):
-                        _merge_into(merged, usage)
+                if not isinstance(record, dict):
+                    if strict:
+                        raise ValueError(
+                            f"Expected a JSON object in {path_obj} at line {line_number}"
+                        )
+                    continue
+                for usage in _record_to_usage(record):
+                    _merge_into(merged, usage)
         return list(merged.values())
 
     # CloudTrail's JSON export stores all events in Records[]. Decode one
@@ -366,15 +459,35 @@ def parse_usage_jsonl(path: Path) -> list[ObservedUsage]:
                         _merge_into(merged, usage)
         if saw_records:
             return list(merged.values())
-    except (json.JSONDecodeError, ValueError):
-        pass
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
+        if strict:
+            raise ValueError(f"Malformed JSON in {path_obj}: {exc}") from exc
 
     # A standalone event document, or a JSONL file with a nonstandard suffix.
     # Only this fallback materializes a JSON object rather than a Records array.
     try:
         with _open_text(path_obj) as stream:
             data = json.load(stream)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        if strict:
+            # Accept JSONL content even when the file has a nonstandard suffix,
+            # but report the first malformed line precisely.
+            line_usages: list[ObservedUsage] = []
+            with _open_text(path_obj) as stream:
+                for line_number, line in enumerate(stream, start=1):
+                    if not line.strip():
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError as line_exc:
+                        raise ValueError(
+                            f"Malformed JSON in {path_obj} at line {line_number}: {line_exc.msg}"
+                        ) from line_exc
+                    if isinstance(record, dict):
+                        line_usages.extend(_record_to_usage(record))
+            if line_usages:
+                return _merge_usages(line_usages)
+            raise ValueError(f"Malformed JSON in {path_obj}: {exc}") from exc
         with _open_text(path_obj) as stream:
             for line in stream:
                 try:
@@ -392,3 +505,8 @@ def parse_usage_jsonl(path: Path) -> list[ObservedUsage]:
             for usage in _record_to_usage(record):
                 _merge_into(merged, usage)
     return list(merged.values())
+
+
+def parse_usage_file(path: Path, *, strict: bool = True) -> list[ObservedUsage]:
+    """Parse an explicitly provided usage path, failing on missing or malformed data."""
+    return parse_usage_jsonl(path, strict=strict)
