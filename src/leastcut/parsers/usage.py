@@ -9,6 +9,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -20,7 +21,8 @@ _ASSUMED_ROLE_ARN_RE = re.compile(
 _ACCOUNT_ARN_RE = re.compile(r"^arn:[^:]+:[^:]+:[^:]*:(\d{12}):")
 _TELEMETRY_KEYS = {
     "principal_id", "iam_calls", "eventName", "workflow_id", "userIdentity",
-    "tools_used", "domains_used", "owner", "Records",
+    "tools_used", "domains_used", "owner", "action", "event", "tool_name",
+    "domain", "actor", "user", "principal", "eventSource", "resource", "resources",
 }
 
 
@@ -56,8 +58,10 @@ def normalize_usage_targets(
     """Resolve usage IDs to loaded principal/workflow IDs without guessing collisions."""
     aliases: dict[str, set[str]] = {}
     principal_accounts = {
-        p.id: _arn_account(p.arn) or _arn_account(p.id) for p in principals
+        p.id: "" if p.account_id_inferred else _arn_account(p.arn) or _arn_account(p.id)
+        for p in principals
     }
+    inferred_ids = {p.id for p in principals if p.account_id_inferred}
     role_ids = {p.id for p in principals if p.kind == "role"}
     for principal in principals:
         candidates = {principal.id, principal.name, principal.arn}
@@ -71,33 +75,51 @@ def normalize_usage_targets(
             if alias:
                 aliases.setdefault(alias, set()).add(workflow.id)
 
-    normalized: list[ObservedUsage] = []
+    resolved: list[tuple[ObservedUsage, str | None]] = []
+    observed_accounts: dict[str, set[str]] = defaultdict(set)
     unresolved: list[str] = []
     for usage in usages:
         raw_id = usage.principal_or_workflow_id
         canonical_arn = normalize_assumed_role_arn(raw_id)
         matches = aliases.get(raw_id, set()) | aliases.get(canonical_arn, set())
         account = _arn_account(raw_id)
+        role_name = _role_name_from_arn(canonical_arn)
         if account:
             matches = {
-                pid for pid in matches if principal_accounts.get(pid) in {"", account}
+                pid for pid in matches
+                if (not role_name or pid not in inferred_ids)
+                and principal_accounts.get(pid) in {"", account}
             }
-        role_name = _role_name_from_arn(raw_id)
         if not matches and role_name:
             matches = {
                 pid for pid in aliases.get(role_name, set())
                 if pid in role_ids
                 and (not account or principal_accounts[pid] in {"", account})
             }
+            if account:
+                exact_account = {pid for pid in matches if principal_accounts[pid] == account}
+                matches = exact_account or matches
         if len(matches) != 1:
             if usage.iam_calls or usage.tools_used or usage.domains_used or usage.owner:
                 unresolved.append(raw_id)
-            normalized.append(usage)
+            resolved.append((usage, None))
             continue
         target = next(iter(matches))
-        normalized.append(
-            usage.model_copy(update={"principal_or_workflow_id": target}, deep=True)
-        )
+        resolved.append((usage, target))
+        if account and target in inferred_ids:
+            observed_accounts[target].add(account)
+
+    normalized = []
+    for usage, target in resolved:
+        if target is None:
+            normalized.append(usage)
+        elif len(observed_accounts.get(target, ())) > 1:
+            unresolved.append(usage.principal_or_workflow_id)
+            normalized.append(usage)
+        else:
+            normalized.append(
+                usage.model_copy(update={"principal_or_workflow_id": target}, deep=True)
+            )
     unresolved = list(dict.fromkeys(unresolved))
     if strict and unresolved:
         joined = ", ".join(unresolved)
@@ -105,7 +127,24 @@ def normalize_usage_targets(
     return normalized, unresolved
 
 
-def _cloudtrail_record_to_usages(record: dict) -> list[ObservedUsage]:
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _cloudtrail_identity(record: dict) -> str:
+    identity = record.get("userIdentity")
+    if not isinstance(identity, dict):
+        return ""
+    session_context = identity.get("sessionContext")
+    issuer = session_context.get("sessionIssuer") if isinstance(session_context, dict) else None
+    issuer_arn = _text(issuer.get("arn")) if isinstance(issuer, dict) else ""
+    identity_arn = normalize_assumed_role_arn(_text(identity.get("arn")))
+    if _arn_account(identity_arn) and _arn_account(issuer_arn) != _arn_account(identity_arn):
+        issuer_arn = ""
+    return issuer_arn or identity_arn or _text(identity.get("userName")) or _text(identity.get("principalId"))
+
+
+def _cloudtrail_record_to_usages(record: dict, *, principal_id: str = "") -> list[ObservedUsage]:
     """
     Convert a single CloudTrail event record to an ObservedUsage.
 
@@ -119,27 +158,14 @@ def _cloudtrail_record_to_usages(record: dict) -> list[ObservedUsage]:
         return []
 
     # Derive principal ID
-    user_identity = record.get("userIdentity", {})
-    principal_id = ""
-    if isinstance(user_identity, dict):
-        session_context = user_identity.get("sessionContext")
-        issuer = session_context.get("sessionIssuer") if isinstance(session_context, dict) else None
-        issuer_arn = issuer.get("arn") if isinstance(issuer, dict) else None
-        identity_arn = str(user_identity.get("arn") or "")
-        principal_id = (
-            issuer_arn
-            or normalize_assumed_role_arn(identity_arn)
-            or user_identity.get("userName")
-            or user_identity.get("principalId")
-            or ""
-        )
+    principal_id = principal_id or _cloudtrail_identity(record)
 
     if not principal_id:
         return []
 
     # Build action string from eventSource + eventName
-    event_source = str(record.get("eventSource") or "")
-    event_name = str(record.get("eventName") or "")
+    event_source = _text(record.get("eventSource"))
+    event_name = _text(record.get("eventName"))
     if not event_name:
         return []
 
@@ -208,30 +234,45 @@ def _merge_usages(usages: list[ObservedUsage]) -> list[ObservedUsage]:
     return list(merged.values())
 
 
-def _record_to_usage(record: dict) -> list[ObservedUsage]:
+class _IncompleteTelemetryError(ValueError):
+    """A telemetry object has no identity or no observed operation."""
+
+
+def _record_to_usage(record: dict, line_no: int) -> list[ObservedUsage]:
     """Parse one CloudTrail, gh-aw audit, or FinOps record."""
-    cloudtrail_usages = _cloudtrail_record_to_usages(record)
+    principal_id = _cloudtrail_identity(record) or next(
+        (value for key in ("principal_id", "workflow_id", "actor", "user", "principal")
+         if (value := _text(record.get(key)))),
+        "",
+    )
+    if not principal_id:
+        raise _IncompleteTelemetryError(f"Incomplete telemetry record at line {line_no}: missing identity")
+
+    cloudtrail_usages = _cloudtrail_record_to_usages(record, principal_id=principal_id)
     if cloudtrail_usages:
         return cloudtrail_usages
 
-    actor = record.get("actor") or record.get("user") or record.get("principal")
-    principal_id = record.get("principal_id") or record.get("workflow_id") or actor
-    action = record.get("action") or record.get("event")
-    if not principal_id:
-        return []
+    action = _text(record.get("action")) or _text(record.get("event"))
     usage = ObservedUsage(
         principal_or_workflow_id=str(principal_id),
         iam_calls=record.get("iam_calls", []),
         tools_used=record.get("tools_used", []),
         domains_used=record.get("domains_used", []),
-        owner=str(record.get("owner") or ""),
+        owner=_text(record.get("owner")),
     )
     if action and (record.get("principal_id") or not record.get("workflow_id")):
         usage.iam_calls.append((str(action), str(record.get("resource", "*"))))
-    if record.get("tool_name"):
-        usage.tools_used.append(str(record["tool_name"]))
-    if record.get("domain"):
-        usage.domains_used.append(str(record["domain"]))
+    if tool := _text(record.get("tool_name")):
+        usage.tools_used.append(tool)
+    if domain := _text(record.get("domain")):
+        usage.domains_used.append(domain)
+    if not (
+        any(_text(action) and _text(resource) for action, resource in usage.iam_calls)
+        or any(_text(tool) for tool in usage.tools_used)
+        or any(_text(domain) for domain in usage.domains_used)
+        or usage.owner
+    ):
+        raise _IncompleteTelemetryError(f"Incomplete telemetry record at line {line_no}: missing usage payload")
     return [usage]
 
 
@@ -247,6 +288,7 @@ class _JSONStream:
         self.chunk_size = chunk_size
         self.buffer = ""
         self.position = 0
+        self.line_number = 1
         self.eof = False
         self.decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
 
@@ -272,6 +314,7 @@ class _JSONStream:
         saw_newline = False
         while self._ensure() and self.buffer[self.position] in " \t\r\n":
             saw_newline |= self.buffer[self.position] in "\r\n"
+            self.line_number += self.buffer[self.position] == "\n"
             self.position += 1
         return saw_newline
 
@@ -295,6 +338,7 @@ class _JSONStream:
                     at_value_boundary = end < len(self.buffer) and self.buffer[end] in ",]} \t\r\n"
                     if not at_value_boundary and self._fill():
                         continue
+                self.line_number += self.buffer.count("\n", self.position, end)
                 self.position = end
                 return value
             except json.JSONDecodeError:
@@ -314,7 +358,8 @@ class _JSONStream:
             if not first:
                 self.take(",")
             first = False
-            yield self.value()
+            self.skip_space()
+            yield self.line_number, self.value()
 
 
 def _iter_json_document(stream: TextIO, *, allow_multiple: bool = False):
@@ -324,6 +369,7 @@ def _iter_json_document(stream: TextIO, *, allow_multiple: bool = False):
         yield from reader.array_items()
     else:
         while True:
+            line_no = reader.line_number
             reader.take("{")
             record = {}
             streamed_records = False
@@ -345,7 +391,7 @@ def _iter_json_document(stream: TextIO, *, allow_multiple: bool = False):
                     record[key] = reader.value()
             reader.take("}")
             if not streamed_records:
-                yield record
+                yield line_no, record
             if not allow_multiple or not reader.skip_space() or reader.peek() != "{":
                 break
     if reader.peek():
@@ -397,19 +443,16 @@ def parse_cloudtrail_records(data: dict | list) -> list[ObservedUsage]:
     return _merge_usages(raw_usages)
 
 
-def _validated_record(record: Any) -> list[ObservedUsage]:
+def _validated_record(record: Any, line_no: int) -> list[ObservedUsage]:
     if not isinstance(record, dict):
         raise ValueError("Expected a JSON object")  # noqa: TRY004
     if "Records" in record:
         if not isinstance(record["Records"], list):
             raise ValueError("Expected a CloudTrail Records array")
-        return [usage for item in record["Records"] for usage in _validated_record(item)]
-    if not (_TELEMETRY_KEYS & record.keys()) and not (
-        (record.get("actor") or record.get("user") or record.get("principal"))
-        and (record.get("action") or record.get("event"))
-    ):
+        return [usage for item in record["Records"] for usage in _validated_record(item, line_no)]
+    if not (_TELEMETRY_KEYS & record.keys()):
         raise ValueError("Unrecognized telemetry object")
-    return _record_to_usage(record)
+    return _record_to_usage(record, line_no)
 
 
 def parse_usage_jsonl(path: Path, *, strict: bool = True) -> list[ObservedUsage]:
@@ -426,8 +469,10 @@ def parse_usage_jsonl(path: Path, *, strict: bool = True) -> list[ObservedUsage]
                     continue
                 try:
                     record = json.loads(line, parse_constant=_reject_json_constant)
-                    for usage in _validated_record(record):
+                    for usage in _validated_record(record, line_number):
                         _merge_into(merged, usage)
+                except _IncompleteTelemetryError:
+                    raise
                 except ValueError as exc:
                     if strict:
                         raise ValueError(f"Invalid telemetry in {path_obj} at line {line_number}: {exc}") from exc
@@ -435,13 +480,17 @@ def parse_usage_jsonl(path: Path, *, strict: bool = True) -> list[ObservedUsage]
             # Process substitution and named pipes commonly have no extension.
             # Read them once, accepting either a JSON export or a stream of objects.
             try:
-                for record in _iter_json_document(stream, allow_multiple=not suffix.endswith(".json")):
+                for line_number, record in _iter_json_document(stream, allow_multiple=not suffix.endswith(".json")):
                     try:
-                        for usage in _validated_record(record):
+                        for usage in _validated_record(record, line_number):
                             _merge_into(merged, usage)
+                    except _IncompleteTelemetryError:
+                        raise
                     except ValueError:
                         if strict:
                             raise
+            except _IncompleteTelemetryError:
+                raise
             except ValueError as exc:
                 if strict:
                     raise ValueError(f"Invalid telemetry JSON in {path_obj}: {exc}") from exc

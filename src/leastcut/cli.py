@@ -130,7 +130,10 @@ def _load_iam_json_file(path: Path) -> tuple[list[IAMPrincipal], list]:
 
 
 def _load_principals(
-    tf_dir: Path | None, iam_json: Path | None, plan_json: Path | None = None
+    tf_dir: Path | None,
+    iam_json: Path | None,
+    plan_json: Path | None = None,
+    account_id: str | None = None,
 ) -> list[IAMPrincipal]:
     principals: list[IAMPrincipal] = []
     if plan_json is not None:
@@ -139,12 +142,31 @@ def _load_principals(
         planned_principals, _ = parse_terraform_plan_json(Path(plan_json))
         principals.extend(planned_principals)
     elif tf_dir is not None:
-        ps, _ = parse_terraform_dir(Path(tf_dir), variables=_TF_VARS, recursive=True)
+        ps, _ = _parse_static_terraform(Path(tf_dir), account_id)
         principals.extend(ps)
     if iam_json is not None:
         ps, _ = _load_iam_json_file(Path(iam_json))
         principals.extend(ps)
     return principals
+
+
+def _validate_account_id(value: str | None) -> str | None:
+    if value is not None and not re.fullmatch(r"[0-9]{12}", value):
+        raise typer.BadParameter("AWS account ID must be 12 digits")
+    return value
+
+
+_AccountIdOption = Annotated[
+    str | None,
+    typer.Option(help="AWS account ID for static Terraform", callback=_validate_account_id),
+]
+
+
+def _parse_static_terraform(directory: Path, account_id: str | None):
+    variables = dict(_TF_VARS)
+    if account_id is not None:
+        variables["account_id"] = account_id
+    return parse_terraform_dir(directory, variables=variables, recursive=True)
 
 
 def _load_workflows(
@@ -252,10 +274,11 @@ def _scan_state(
     ghaw_dir: Path | None,
     usage_path: Path | None,
     plan_json: Path | None = None,
+    account_id: str | None = None,
 ) -> tuple:
     """Load every pipeline component from disk. Returns real parsed data."""
     rules = _load_rules(rules_dir)
-    principals = _load_principals(tf_dir, iam_json, plan_json)
+    principals = _load_principals(tf_dir, iam_json, plan_json, account_id)
     workflows, lock_jobs = _load_workflows(ghaw_dir)
     usage = _load_usage(usage_path)
     return rules, principals, workflows, lock_jobs, usage
@@ -323,6 +346,11 @@ def _merge_principal_sources(principals: list[IAMPrincipal]) -> list[IAMPrincipa
             existing.assume_role_policy = principal.assume_role_policy
         if principal.permissions_boundary is not None:
             existing.permissions_boundary = principal.permissions_boundary
+        if existing.account_id_inferred and not principal.account_id_inferred and principal.arn:
+            id_by_arn.pop(existing.arn, None)
+            existing.arn = principal.arn
+            existing.account_id_inferred = False
+            id_by_arn[principal.arn] = existing.id
     return list(merged.values())
 
 
@@ -335,6 +363,7 @@ def _verify_emitted_sources(
     usages: list[ObservedUsage],
     expected_principals: list[IAMPrincipal],
     expected_workflows: list[WorkflowSpec],
+    account_id: str | None = None,
 ) -> object:
     """Reparse the actual emitted source tree and verify its current state."""
     principals: list[IAMPrincipal] = []
@@ -342,7 +371,7 @@ def _verify_emitted_sources(
     with warnings.catch_warnings(record=True) as emitted_warnings:
         warnings.simplefilter("always")
         if any(out_dir.rglob("*.tf")):
-            parsed, _ = parse_terraform_dir(out_dir, variables=_TF_VARS, recursive=True)
+            parsed, _ = _parse_static_terraform(out_dir, account_id)
             principals.extend(parsed)
         if iam_json is not None:
             relative = next(
@@ -537,13 +566,14 @@ def scan(
     project_dir: Annotated[
         Path, typer.Argument(help="project root (auto-discovers Terraform, plans, and gh-aw)")
     ] = Path("."),
+    account_id: _AccountIdOption = None,
 ) -> None:
     """Scan IAM + gh-aw sources for escalations, OIDC risks, and governance gaps."""
     tf_dir, ghaw_dir, plan_json = _discover_project_inputs(
         project_dir, tf_dir, ghaw_dir, plan_json
     )
     rules, principals, workflows, lock_jobs, usages = _scan_state(
-        rules_dir, tf_dir, iam_json, ghaw_dir, usage, plan_json
+        rules_dir, tf_dir, iam_json, ghaw_dir, usage, plan_json, account_id
     )
 
     if not principals and not workflows:
@@ -620,13 +650,14 @@ def cut(
     project_dir: Annotated[
         Path, typer.Argument(help="project root (auto-discovers Terraform, plans, and gh-aw)")
     ] = Path("."),
+    account_id: _AccountIdOption = None,
 ) -> None:
     """Run the full rollback-cut pipeline with a hard verification safety gate."""
     tf_dir, ghaw_dir, plan_json = _discover_project_inputs(
         project_dir, tf_dir, ghaw_dir, plan_json
     )
     rules, principals, workflows, lock_jobs, usages = _scan_state(
-        rules_dir, tf_dir, iam_json, ghaw_dir, usage, plan_json
+        rules_dir, tf_dir, iam_json, ghaw_dir, usage, plan_json, account_id
     )
 
     if not principals and not workflows:
@@ -637,7 +668,7 @@ def cut(
         raise typer.Exit(code=2)
 
     try:
-        usages, _ = normalize_usage_targets(
+        resolved_usages, _ = normalize_usage_targets(
             usages, principals, workflows, strict=True
         )
     except ValueError as exc:
@@ -648,7 +679,7 @@ def cut(
         principals, rules, workflows, now_iso=DEFAULT_NOW
     )
 
-    cut_result = compute_rollback_cut(principals, rules, usages, workflows, strict=strict)
+    cut_result = compute_rollback_cut(principals, rules, resolved_usages, workflows, strict=strict)
     report = verify_cut(
         cut_result,
         principals,
@@ -691,7 +722,7 @@ def cut(
                     principals,
                     rules,
                     workflows,
-                    usages,
+                    resolved_usages,
                     cut=cut_result,
                     report=report,
                     attack_paths=attack_paths,
@@ -731,6 +762,7 @@ def cut(
             usages,
             principals,
             workflows,
+            account_id,
         )
         if not report.verified:
             err.print(
@@ -768,7 +800,7 @@ def cut(
                 principals,
                 rules,
                 workflows,
-                usages,
+                resolved_usages,
                 cut=cut_result,
                 report=report,
                 patches=patches,
@@ -784,7 +816,7 @@ def cut(
                 principals,
                 rules,
                 workflows,
-                usages,
+                resolved_usages,
                 cut=cut_result,
                 report=report,
                 attack_paths=attack_paths,
@@ -812,6 +844,7 @@ def verify(
         Path | None,
         typer.Option(help="terraform show -json plan file (resolved modules/resources)"),
     ] = None,
+    account_id: _AccountIdOption = None,
 ) -> None:
     """Verify a patched target (or .rl graph): 0 escalations + 100% usage."""
     rules = _load_rules(rules_dir)
@@ -854,13 +887,18 @@ def verify(
         except ValueError as exc:
             err.print(f"[red]Cannot verify observed usage: {exc}[/red]")
             raise typer.Exit(code=2) from exc
+        if account_id is not None:
+            for principal in principals:
+                if principal.account_id_inferred:
+                    parts = principal.arn.split(":", 5)
+                    parts[4] = account_id
+                    principal.arn = ":".join(parts)
+                    principal.account_id_inferred = False
     elif plan_json is None:
         principals = []
         workflows = []
         if target is not None and target.is_dir():
-            principals, _ = parse_terraform_dir(
-                target, variables=_TF_VARS, recursive=True
-            )
+            principals, _ = _parse_static_terraform(target, account_id)
             workflows, _ = _load_workflows(target, recursive=True)
             for json_path in sorted(target.rglob("*.json")):
                 try:

@@ -651,3 +651,95 @@ def test_benchmark_counts_parsed_files_and_verifies_strict_baseline() -> None:
     assert result["unsatisfied_usages"] == result["broken_usages"] == 0
     assert result["post_cut_paths"] == 0
     assert result["verified"] is True
+
+
+def test_incomplete_telemetry_fails_cut_and_verify(tmp_path: Path) -> None:
+    target = tmp_path / "infra"
+    target.mkdir()
+    (target / "main.tf").write_text('resource "aws_iam_user" "runner" { name = "runner" }\n')
+    usage = tmp_path / "usage.jsonl"
+    for record, reason in [
+        ({"eventName": "GetObject"}, "missing identity"),
+        ({"eventName": "GetObject", "userIdentity": {"arn": " "}}, "missing identity"),
+        ({"principal_id": "runner", "iam_calls": []}, "missing usage payload"),
+    ]:
+        usage.write_text("\n" + json.dumps(record) + "\n")
+        message = f"Incomplete telemetry record at line 2: {reason}"
+        with pytest.raises(ValueError, match=message):
+            parse_usage_jsonl(usage)
+        for command in ("cut", "verify"):
+            result = runner.invoke(app, [command, str(target), "--usage", str(usage)])
+            assert result.exit_code == 2, result.output
+            assert message in result.output
+            assert "usages preserved" not in result.output
+
+    cloudtrail = tmp_path / "cloudtrail.json"
+    cloudtrail.write_text('{"Records": [\n  {"eventName": "GetObject"}\n]}')
+    with pytest.raises(ValueError, match="Incomplete telemetry record at line 2: missing identity"):
+        parse_usage_jsonl(cloudtrail)
+
+
+def test_static_role_account_inference_and_explicit_account_matching(tmp_path: Path) -> None:
+    def event(account: str) -> dict:
+        return {
+            "eventSource": "s3.amazonaws.com",
+            "eventName": "GetObject",
+            "userIdentity": {"arn": f"arn:aws:sts::{account}:assumed-role/app-worker/session-1"},
+            "resources": [{"ARN": "arn:aws:s3:::acme-data/*"}],
+        }
+
+    def app_worker(parsed):
+        principals, _ = parsed
+        return next(p for p in principals if p.name == "app-worker")
+
+    source = REAL_SCAN / "infra" / "main.tf"
+    assert app_worker(parse_terraform_file(source)).account_id_inferred
+    configured = app_worker(parse_terraform_file(source, variables={"aws_account_id": "210987654321"}))
+    assert configured.arn == "arn:aws:iam::210987654321:role/app-worker"
+    assert not configured.account_id_inferred
+
+    usage = tmp_path / "usage.jsonl"
+    observation = json.dumps(event("210987654321")) + "\n"
+    usage.write_text((REAL_SCAN / "usage" / "telemetry.jsonl").read_text() + observation)
+    output = tmp_path / "patched"
+    cut = runner.invoke(app, ["cut", str(REAL_SCAN), "--usage", str(usage), "--out-dir", str(output)])
+    assert cut.exit_code == 0, cut.output
+    usage.write_text(observation)
+
+    verify_args = ["verify", str(output), "--usage", str(usage)]
+    inferred = runner.invoke(app, verify_args)
+    assert inferred.exit_code == 0, inferred.output
+    assert "usages preserved" in inferred.output
+    matching = runner.invoke(app, [*verify_args, "--account-id", "210987654321"])
+    assert matching.exit_code == 0, matching.output
+    mismatch = runner.invoke(app, [*verify_args, "--account-id", "123456789012"])
+    assert mismatch.exit_code == 2, mismatch.output
+    assert "Strict usage matching failed" in mismatch.output
+
+    conflicting = json.dumps(event("999999999999")) + "\n"
+    usage.write_text(observation + conflicting)
+    ambiguous = runner.invoke(app, verify_args)
+    assert ambiguous.exit_code == 2, ambiguous.output
+    assert "Strict usage matching failed" in ambiguous.output
+
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps({"planned_values": {"root_module": {"resources": [
+        {
+            "address": "aws_iam_role.app-worker", "type": "aws_iam_role",
+            "values": {"name": "app-worker", "arn": "arn:aws:iam::123456789012:role/app-worker"},
+        },
+        {
+            "address": "aws_iam_role_policy.read", "type": "aws_iam_role_policy",
+            "values": {"role": "app-worker", "policy": {"Statement": [{
+                "Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::acme-data/*",
+            }]}},
+        },
+    ]}}}))
+    plan_args = ["verify", "--plan-json", str(plan_file), "--usage", str(usage)]
+    usage.write_text(json.dumps(event("123456789012")) + "\n")
+    same_account = runner.invoke(app, plan_args)
+    assert same_account.exit_code == 0, same_account.output
+    usage.write_text(conflicting)
+    foreign_account = runner.invoke(app, [*plan_args, "--account-id", "999999999999"])
+    assert foreign_account.exit_code == 2, foreign_account.output
+    assert "Strict usage matching failed" in foreign_account.output

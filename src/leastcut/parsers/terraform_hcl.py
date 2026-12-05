@@ -27,6 +27,8 @@ from leastcut.models import IAMPrincipal, PolicyDocument, PolicyStatement
 # ---------------------------------------------------------------------------
 
 _DEFAULT_ACCOUNT = "123456789012"
+_ACCOUNT_ID = re.compile(r"[0-9]{12}")
+_IAM_ARN = re.compile(r"arn:[^:]+:iam::([0-9]{12}):[^:]+")
 
 
 def _strip_quotes(value: Any) -> str:
@@ -407,6 +409,7 @@ class _TFState:
         self.source_path = str(tf_file)
         self.variables = variables
         self.account_id = _DEFAULT_ACCOUNT
+        self.account_id_inferred = True
 
         # Raw resource registries keyed by TF resource name
         self.users: dict[str, dict] = {}
@@ -418,6 +421,7 @@ class _TFState:
 
         # Data source policy documents keyed by TF data source name
         self.data_policy_docs: dict[str, dict] = {}  # raw hcl block
+        self.caller_identities: dict[str, dict] = {}
 
         # Attachment lists: principal_tf_name → list of policy_tf_name
         self.user_policy_attachments: dict[str, list[str]] = {}
@@ -518,8 +522,8 @@ class _TFState:
 
         return _policy_body_to_statements(resolved, self.source_path, self.effective_variables())
 
-    def process_hcl(self, parsed: dict) -> None:
-        """Walk the hcl2-parsed dict and populate internal state."""
+    def collect_inputs(self, parsed: dict) -> None:
+        """Collect account and policy inputs before processing resource blocks."""
         # --- Variables ---
         for var_block in parsed.get("variable", []):
             if not isinstance(var_block, dict):
@@ -537,15 +541,50 @@ class _TFState:
                 continue
             for ds_type, ds_names in data_block.items():
                 ds_type_clean = _strip_quotes(ds_type)
-                if ds_type_clean != "aws_iam_policy_document":
-                    continue
                 if not isinstance(ds_names, dict):
                     continue
                 for ds_name, ds_attrs in ds_names.items():
                     name_clean = _strip_quotes(ds_name)
-                    if isinstance(ds_attrs, dict):
+                    if not isinstance(ds_attrs, dict):
+                        continue
+                    if ds_type_clean == "aws_iam_policy_document":
                         self.data_policy_docs[name_clean] = ds_attrs
+                    elif ds_type_clean == "aws_caller_identity":
+                        self.caller_identities[name_clean] = ds_attrs
 
+    def resolve_account(self) -> None:
+        variables = self.effective_variables()
+        for source in (self.variables, variables):
+            for key in ("account_id", "aws_account_id"):
+                account = _strip_quotes(source.get(key))
+                if _ACCOUNT_ID.fullmatch(account):
+                    self.account_id, self.account_id_inferred = account, False
+                    return
+
+        accounts = set()
+        for name, attrs in self.caller_identities.items():
+            for attr in ("account_id", "arn"):
+                value = variables.get(f"data.aws_caller_identity.{name}.{attr}", attrs.get(attr))
+                resolved = _resolve_var(_strip_quotes(value), variables)
+                match = _IAM_ARN.fullmatch(resolved)
+                account = match[1] if match else resolved
+                if _ACCOUNT_ID.fullmatch(account):
+                    accounts.add(account)
+        if len(accounts) == 1:
+            self.account_id, self.account_id_inferred = accounts.pop(), False
+
+    def _principal_arn(self, kind: str, label: str, attrs: dict) -> tuple[str, bool]:
+        variables = self.effective_variables()
+        explicit_arn = _resolve_var(_strip_quotes(attrs.get("arn")), variables)
+        if _IAM_ARN.fullmatch(explicit_arn):
+            return explicit_arn, False
+        name = _resolve_var(_strip_quotes(attrs.get("name")), variables)
+        if not re.fullmatch(r"[\w+=,.@-]+", name):
+            name = label
+        return f"arn:aws:iam::{self.account_id}:{kind}/{name}", self.account_id_inferred
+
+    def process_hcl(self, parsed: dict) -> None:
+        """Walk the hcl2-parsed resources after resolving account inputs."""
         # --- Resources ---
         for resource_block in parsed.get("resource", []):
             if not isinstance(resource_block, dict):
@@ -594,7 +633,6 @@ class _TFState:
         name = _strip_quotes(attrs.get("name", policy_tf_name))
         policy_body = attrs.get("policy", "")
 
-        # Build ARN; we don't have account from caller_identity typically
         arn = f"arn:aws:iam::{self.account_id}:policy/{name}"
 
         # Check if AWS-managed (by ARN prefix)
@@ -695,7 +733,7 @@ class _TFState:
 
         # Build users
         for user_tf_name in self.users:
-            arn = f"arn:aws:iam::{self.account_id}:user/{user_tf_name}"
+            arn, inferred = self._principal_arn("user", user_tf_name, self.users[user_tf_name])
             attached = [
                 self.policies[pname]
                 for pname in self.user_policy_attachments.get(user_tf_name, [])
@@ -718,6 +756,7 @@ class _TFState:
                     name=user_tf_name,
                     kind="user",
                     arn=arn,
+                    account_id_inferred=inferred,
                     attached_policies=attached,
                     inline_policies=inline,
                     tags=self._parse_tags(self.users.get(user_tf_name, {})),
@@ -726,7 +765,7 @@ class _TFState:
 
         # Build roles
         for role_tf_name, attrs in self.roles.items():
-            arn = f"arn:aws:iam::{self.account_id}:role/{role_tf_name}"
+            arn, inferred = self._principal_arn("role", role_tf_name, attrs)
             attached = [
                 self.policies[pname]
                 for pname in self.role_policy_attachments.get(role_tf_name, [])
@@ -762,6 +801,7 @@ class _TFState:
                     name=role_tf_name,
                     kind="role",
                     arn=arn,
+                    account_id_inferred=inferred,
                     attached_policies=attached,
                     inline_policies=inline,
                     assume_role_policy=assume_policy,
@@ -771,7 +811,7 @@ class _TFState:
 
         # Build groups
         for group_tf_name in self.groups:
-            arn = f"arn:aws:iam::{self.account_id}:group/{group_tf_name}"
+            arn, inferred = self._principal_arn("group", group_tf_name, self.groups[group_tf_name])
             attached = [
                 self.policies[pname]
                 for pname in self.group_policy_attachments.get(group_tf_name, [])
@@ -783,6 +823,7 @@ class _TFState:
                     name=group_tf_name,
                     kind="group",
                     arn=arn,
+                    account_id_inferred=inferred,
                     attached_policies=attached,
                     tags=self._parse_tags(self.groups.get(group_tf_name, {})),
                 )
@@ -817,8 +858,8 @@ def parse_terraform_files(
     if not files:
         return [], []
     state = _TFState(files[0], variables or {})
+    parsed_files = []
     for tf_file in files:
-        state.source_path = str(tf_file)
         try:
             text = tf_file.read_text(encoding="utf-8")
             if re.search(r'\bdynamic\s+"statement"\s*\{', text):
@@ -836,6 +877,11 @@ def parse_terraform_files(
                 stacklevel=2,
             )
             continue
+        parsed_files.append((tf_file, parsed))
+        state.collect_inputs(parsed)
+    state.resolve_account()
+    for tf_file, parsed in parsed_files:
+        state.source_path = str(tf_file)
         state.process_hcl(parsed)
     return state.build_principals()
 

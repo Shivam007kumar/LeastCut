@@ -64,6 +64,8 @@ class IAMPrincipal(BaseModel):
     name: str
     kind: Literal["user", "role", "group"]
     arn: str = ""
+    # Static HCL can construct an ARN before the provider account is known.
+    account_id_inferred: bool = False
     attached_policies: list[PolicyDocument] = Field(default_factory=list)
     inline_policies: list[PolicyDocument] = Field(default_factory=list)
     # Permissions boundary: when set, only actions allowed by BOTH the
