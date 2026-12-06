@@ -127,9 +127,8 @@ section[id] { scroll-margin-top: 1rem; }
 .trace-legend, .graph-keys { color: var(--muted); font-size: .96rem; }
 .trace-controls { gap: .4rem; }
 .trace-controls button { min-height: 2.15rem; }
-.loop-toggle, .rules-toggle { display: inline-flex; align-items: center; gap: .28rem; }
-.loop-toggle { margin-inline-start: .15rem; font-size: .98rem; }
-.loop-toggle input, .rules-toggle input { accent-color: var(--ink); }
+.rules-toggle { display: inline-flex; align-items: center; gap: .28rem; }
+.rules-toggle input { accent-color: var(--ink); }
 .edge-key { display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap; }
 .edge-key::before { content: ''; width: 1.11rem; border-top: 2px solid; }
 .edge-key.oidc::before { color: var(--amber); border-top-style: dashed; }

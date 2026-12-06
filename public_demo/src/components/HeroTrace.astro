@@ -140,7 +140,6 @@ const shorten = (label: string, limit = 24) => label.length > limit ? `${label.s
     <div class="trace-controls">
       <button class="primary" type="button" data-cut>Strict Cut</button>
       <button type="button" data-replay><span aria-hidden="true">↻</span> Replay</button>
-      <label class="loop-toggle"><input type="checkbox" data-loop /> Loop</label>
     </div>
   </figcaption>
   <p class="sr-only" role="status" data-trace-status></p>
@@ -152,7 +151,6 @@ const shorten = (label: string, limit = 24) => label.length > limit ? `${label.s
   const scenes = [...trace.querySelectorAll<HTMLElement | SVGElement>('[data-trace-fixture]')];
   const marks = [...trace.querySelectorAll<SVGPathElement>('.trace-escalation')];
   const cut = trace.querySelector<HTMLButtonElement>('[data-cut]')!;
-  const loop = trace.querySelector<HTMLInputElement>('[data-loop]')!;
   const status = trace.querySelector<HTMLElement>('[data-trace-status]')!;
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   type Stage = 'before' | 'drawing' | 'hold' | 'severing' | 'after';
@@ -197,7 +195,6 @@ const shorten = (label: string, limit = 24) => label.length > limit ? `${label.s
 
   function finish() {
     show('after');
-    if (loop.checked && !motion.matches) schedule(1200, replay);
   }
 
   function sever() {
@@ -232,23 +229,13 @@ const shorten = (label: string, limit = 24) => label.length > limit ? `${label.s
   }
 
   function updateMotion() {
-    loop.disabled = motion.matches;
     if (motion.matches) {
-      loop.checked = false;
       reset();
     } else if (visible) replay();
   }
 
   cut.addEventListener('click', sever);
   trace.querySelector('[data-replay]')?.addEventListener('click', replay);
-  loop.addEventListener('change', () => {
-    if (stage !== 'after') return;
-    if (loop.checked) replay();
-    else {
-      pause();
-      pending = undefined;
-    }
-  });
   connectFixturePicker(trace.querySelector('select')!, id => {
     for (const scene of scenes) scene.toggleAttribute('hidden', scene.dataset.traceFixture !== id);
     if (visible) replay();
