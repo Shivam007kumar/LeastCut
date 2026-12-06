@@ -6,6 +6,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from shutil import copyfile
 from threading import Barrier
 
 import pytest
@@ -303,6 +304,44 @@ def test_scan_auto_discovers_terraform_from_positional_project(tmp_path: Path) -
     assert result.exit_code == 0, result.output
     assert "Active IAM Escalations" in result.output
     assert "No principals or workflows found" not in result.output
+
+
+def test_scan_runs_relate_queries_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    statements = []
+    execute = GraphActor.execute
+
+    def record(actor, cypher, params=None):
+        statements.append(cypher)
+        return execute(actor, cypher, params)
+
+    monkeypatch.setattr(GraphActor, "execute", record)
+    result = runner.invoke(app, ["scan", str(REAL_SCAN)])
+
+    assert result.exit_code == 0, result.output
+    assert any("labels(n) AS labels, count(*)" in statement for statement in statements)
+    assert any("ANY SHORTEST" in statement for statement in statements)
+    assert any("Attack paths" in line and "3" in line for line in result.output.splitlines())
+
+
+def test_query_reads_demo_graph_without_modifying_it(tmp_path: Path) -> None:
+    db = tmp_path / "demo.rl"
+    copyfile(REPO / "data" / "leastcut.rl", db)
+    original = db.read_bytes()
+    cypher = (
+        "MATCH (w:Workflow)-[:OIDC_TRUSTS]->(p:Principal)-[:CAN_ESCALATE]->(r:Rule) "
+        "RETURN w.id AS workflow, p.id AS role, r.id AS rule"
+    )
+    result = runner.invoke(app, ["query", str(db), cypher])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == [
+        {"workflow": "ci-triage", "role": "github-deploy", "rule": "iam-001"},
+    ]
+    write = runner.invoke(app, ["query", str(db), "CREATE (:Rule {id: 'unexpected'})"])
+    assert write.exit_code == 2, write.output
+    assert "read-only" in write.output
+    assert db.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [db]
 
 
 def test_default_rules_fall_back_to_packaged_data_from_another_cwd(

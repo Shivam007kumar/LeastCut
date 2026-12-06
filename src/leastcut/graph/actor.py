@@ -69,8 +69,9 @@ class GraphActor:
         actor.close()
     """
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(self, db_path: str | Path = ":memory:", *, read_only: bool = False) -> None:
         self._db_path = str(db_path)
+        self._read_only = read_only
         self._queue: queue.Queue = queue.Queue()
         self._closed = False
         self._state_lock = threading.Lock()
@@ -79,7 +80,11 @@ class GraphActor:
         )
         self._thread.start()
         # Connect eagerly on the worker thread so file locks are taken now.
-        self._call(_CONNECT)
+        try:
+            self._call(_CONNECT)
+        except BaseException:
+            self.close()
+            raise
 
     # -- worker infrastructure ------------------------------------------
 
@@ -89,7 +94,8 @@ class GraphActor:
             item = self._queue.get()
             if item is None:
                 if conn is not None:
-                    for closer in ("commit", "flush", "close"):
+                    closers = ("close",) if self._read_only else ("commit", "flush", "close")
+                    for closer in closers:
                         try:
                             getattr(conn, closer)()
                         except Exception:  # noqa: BLE001, S110
@@ -98,7 +104,7 @@ class GraphActor:
             fn, args, kwargs, reply = item
             if fn is _CONNECT:
                 try:
-                    conn = relate.connect(self._db_path)
+                    conn = relate.connect(self._db_path, read_only=self._read_only)
                     reply.put((None, None))
                 except BaseException as exc:  # noqa: BLE001
                     reply.put((None, exc))

@@ -44,22 +44,19 @@ def query_node_counts(actor: GraphActor) -> dict[str, int]:
 
 def query_escalation_paths(actor: GraphActor) -> list[AttackPath]:
     """
-    Return every escalation path in the graph.
-
-    Two path shapes:
-      1. direct: Principal -[CAN_ESCALATE]-> Rule (one path per principal,
-         rule_ids = every rule that principal can escalate to)
-      2. cross-plane: Workflow -[OIDC_TRUSTS]-> Role -[CAN_ESCALATE]-> Rule
+    Return direct escalations and the shortest trust path per source and
+    escalating role. Group the rules reachable through each route.
     """
     paths: list[AttackPath] = []
-
-    # Direct: principal → rule
+    matches = (
+        "MATCH (role:Principal)-[e:CAN_ESCALATE WHERE coalesce(e.allowed, true) = true]"
+        "->(rule:Rule) "
+    )
     rows = actor.execute(
-        "MATCH (p:Principal)-[r:CAN_ESCALATE]->(rule:Rule) "
-        "RETURN p.id AS src, collect(rule.id) AS rules"
+        matches + "RETURN role.id AS src, collect(DISTINCT rule.id) AS rules"
     )
     for row in rows:
-        rules = row.get("rules") or []
+        rules = sorted(row.get("rules") or [])
         if not rules:
             continue
         paths.append(
@@ -69,27 +66,30 @@ def query_escalation_paths(actor: GraphActor) -> list[AttackPath]:
                 hops=1,
                 path_nodes=[row["src"]],
                 path_type="direct",
-                rule_ids=sorted(rules),
+                rule_ids=rules,
             )
         )
 
-    # Cross-plane: workflow → role → rule
+    # Trust hops lead to a principal with an active rule match.
     rows = actor.execute(
-        "MATCH (w:Workflow)-[:OIDC_TRUSTS]->(role:Principal)-[:CAN_ESCALATE]->(rule:Rule) "
-        "RETURN w.id AS src, role.id AS via, collect(DISTINCT rule.id) AS rules"
+        matches
+        + "WITH role, collect(DISTINCT rule.id) AS rules "
+        "MATCH p = ANY SHORTEST (s)"
+        "-[r:ASSUMES|OIDC_TRUSTS WHERE coalesce(r.allowed, true) = true]->+(role) "
+        "WHERE s <> role "
+        "RETURN labels(s) AS labels, [n IN nodes(p) | n.id] AS nodes, rules"
     )
     for row in rows:
-        rules = row.get("rules") or []
-        if not rules:
-            continue
+        rules = sorted(row["rules"])
+        nodes = row["nodes"]
         paths.append(
             AttackPath(
-                source=row["src"],
+                source=nodes[0],
                 target=rules[0],
-                hops=2,
-                path_nodes=[row["src"], row["via"]],
-                path_type="cross-plane",
-                rule_ids=sorted(rules),
+                hops=len(nodes),
+                path_nodes=nodes,
+                path_type="cross-plane" if "Workflow" in row["labels"] else "assume-chain",
+                rule_ids=rules,
             )
         )
 

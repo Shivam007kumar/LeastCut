@@ -4,6 +4,7 @@ LeastCut CLI — Rich + Typer.
 Commands:
   leastcut scan   — scan Terraform / IAM JSON / gh-aw sources for escalations,
                     OIDC risks, unpinned actions, and missing AI owner tags.
+  leastcut query  — run read-only Cypher 25 on a RelateDB graph.
   leastcut cut    — run the full pipeline (parse → compute_rollback_cut →
                     verify_cut → generate_patches) with a hard safety gate:
                     patched files are NEVER written when verification fails.
@@ -25,6 +26,7 @@ import warnings
 from pathlib import Path
 from typing import Annotated
 
+import relate
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -583,38 +585,47 @@ def scan(
         )
         raise typer.Exit(code=2)
 
-    if db != ":memory:":
-        with GraphActor(db) as actor:
-            init_schema(actor)
-            load_environment(actor, principals, rules, workflows, lock_jobs)
-            counts = query_node_counts(actor)
-            paths = query_escalation_paths(actor)
-    else:
-        paths = find_attack_paths(principals, rules, workflows, now_iso=DEFAULT_NOW)
-        counts = {
-            "Principal": len(principals),
-            "Rule": len(rules),
-            "Workflow": len(workflows),
-        }
+    with GraphActor(db) as actor:
+        load_environment(actor, principals, rules, workflows, lock_jobs)
+        counts = query_node_counts(actor)
+        paths = query_escalation_paths(actor)
 
     t = Table(title="Scan Summary")
     t.add_column("Metric")
     t.add_column("Value")
     for k in ("Principal", "Rule", "Workflow"):
         t.add_row(k, str(counts.get(k, 0)))
-    t.add_row("Attack paths", str(len(paths)))
+    t.add_row("Attack paths", str(sum(len(path.rule_ids) for path in paths)))
     out.print(t)
 
     findings = _print_scan_tables(
         principals, workflows, lock_jobs, usages, rules, command="scan"
     )
 
-    if findings:
+    if findings or paths:
         out.print("[yellow]Findings detected.[/yellow]")
         if fail_on_findings:
             raise typer.Exit(code=1)
     else:
         out.print("[green]No violations found.[/green]")
+
+
+@app.command()
+def query(
+    db_path: Annotated[
+        Path,
+        typer.Argument(exists=True, dir_okay=False, help="Path to an existing RelateDB .rl file"),
+    ],
+    cypher: Annotated[str, typer.Argument(help="Cypher 25 query")],
+) -> None:
+    """Run a read-only Cypher 25 query and output JSON rows."""
+    try:
+        with GraphActor(db_path, read_only=True) as actor:
+            rows = actor.execute(cypher)
+    except (relate.Error, OSError) as exc:
+        typer.echo(f"RelateDB query failed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(json.dumps(rows, indent=2, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------------------
@@ -866,7 +877,7 @@ def verify(
             err.print(f"[red]Graph file not found: {target}[/red]")
             raise typer.Exit(code=2)
         if usage is None:
-            with GraphActor(str(target)) as actor:
+            with GraphActor(target, read_only=True) as actor:
                 paths = query_escalation_paths(actor)
                 counts = query_node_counts(actor)
             ok = len(paths) == 0
@@ -881,7 +892,7 @@ def verify(
             out.print("[green]Verified: 0 escalation paths.[/green]")
             return
         try:
-            with GraphActor(str(target)) as actor:
+            with GraphActor(target, read_only=True) as actor:
                 principals, workflows = read_verification_sources(actor)
                 graph_paths = query_escalation_paths(actor)
         except ValueError as exc:
