@@ -42,6 +42,14 @@ leastcut bulk-scan ../repos --json-out /tmp/leastcut-bulk.json
 
 `audit` lists toolsets, Bash access, network allowlists, and `id-token` permissions. It flags declared tools or domains absent from the corresponding observations when those observations are available. It also reports unpinned actions and any missing AI owner tags in the supplied IAM inputs. `bulk-scan` gives one row per project with finding counts and parse errors. Use the JSON output to sort projects, then scan each flagged project individually.
 
+To save a scan for later inspection, pass `--db` with a fresh file path. From the LeastCut checkout, these commands rebuild the bundled pre-cut graph and read its workflow IDs.
+
+```bash
+rebuilt="$(mktemp -d)/leastcut.rl"
+leastcut scan data/real_scan --db "$rebuilt"
+leastcut query "$rebuilt" 'MATCH (w:Workflow) RETURN w.id AS workflow'
+```
+
 ## Workflow 2 — Safe production cuts with telemetry
 
 1. **Collect representative usage.** Save CloudTrail events as JSON, JSONL, or a gzipped export. Include successful calls from each in-scope role across routine runs, deployments, and scheduled jobs. Event history covers regional management events. Include trail exports if the workloads also need data events. For gh-aw, gather tools and contacted domains from successful workflow runs. [CloudTrail event history](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/view-cloudtrail-events.html)
@@ -52,7 +60,7 @@ leastcut bulk-scan ../repos --json-out /tmp/leastcut-bulk.json
 
    Replace the run ID with a representative Actions run. Use the audit and its downloaded logs to record observed tools and domains in the usage JSONL, keyed by workflow ID. For a mixed cut, include both IAM and workflow observations in the same input file. [gh-aw audit reference](https://github.github.com/gh-aw/reference/audit/) · [LeastCut usage example](data/real_scan/usage/telemetry.jsonl)
 
-2. **Choose the Terraform input.** For static HCL, pass the real 12-digit AWS account with `--account-id` so assumed-role usage can match across accounts. For evaluated modules, `for_each`, `count`, or computed values, export a saved plan with `terraform show -json tfplan > plan.json` and pass `--plan-json plan.json`. The plan supplies the resolved identities. Add `--tf-dir` with the matching source directory when you want Terraform patches from that analysis.
+2. **Choose the Terraform input.** For static HCL, pass the role's 12-digit AWS account with `--account-id` to `scan`, `cut`, or `verify`. When the account is unknown, LeastCut can match an assumed-role session to a unique role name. Verification rejects ambiguous cross-account matches. For evaluated modules, `for_each`, `count`, or computed values, export a saved plan with `terraform show -json tfplan > plan.json` and pass `--plan-json plan.json`. ARNs resolved in the plan retain their account IDs. Add `--tf-dir` with the matching source directory when you want Terraform patches from that analysis.
 
 3. **Generate and review a strict proposal.** From the target repository, set `usage` to your collected input and replace the example account ID. `--strict` prevents adding permissions absent from the source state. `--out-dir` writes the proposed sources to a fresh or empty directory.
 
@@ -65,7 +73,7 @@ leastcut bulk-scan ../repos --json-out /tmp/leastcut-bulk.json
      --out-dir "$out/patched" --pr-md "$out/review.md"
    ```
 
-   Read `review.md` and inspect the diffs before applying them. Check the remaining modeled paths, preserved usage, and each proposed IAM or workflow change. Replace any proposed `owner@example.com` tag with the responsible team's address. If verification fails, review the diagnostics and resolve missing coverage or usage mismatches before using any emitted files.
+   Read `review.md` and inspect the diffs before applying them. Check the remaining modeled paths, preserved usage, and each proposed IAM or workflow change. For a missing or malformed FinOps owner tag, the cut uses an email from telemetry for that principal or proposes `owner@example.com`. Verification checks the email format. Confirm the responsible team and replace any placeholder before applying the patch. If verification fails, review the diagnostics and resolve missing coverage or usage mismatches before using any emitted files.
 
 4. **Verify the reviewed result.** Run this after any edits to the staged output, with the same account and observations.
 

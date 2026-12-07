@@ -1,129 +1,125 @@
 # LeastCut
 
-LeastCut connects GitHub agentic workflows, AWS IAM, and AI cost ownership to find privilege-escalation paths and verify least-privilege patches against observed usage.
+LeastCut checks GitHub agentic workflows (`gh-aw`) and AWS IAM on pull requests, flags modeled privilege-escalation paths, and proposes a source patch it verifies against supplied usage.
 
-[Live demo](https://leastcut.tech)
-
-## Use case
-
-A CI audit can flag a workflow that requests an OIDC token. A Terraform scan can flag broad trust or a risky IAM policy. A FinOps check can flag an unowned Bedrock role. Each sees one layer. Connecting them shows which workflows can reach a risky role through another role, which policy grants the permissions, and which AI-capable principals lack an owner.
-
-```text
-(:Workflow)-[:OIDC_TRUSTS]->(:Principal)-[:ASSUMES]->(:Principal)-[:CAN_ESCALATE]->(:Rule)
-```
-
-LeastCut proposes source patches and rechecks modeled paths, observed IAM calls, workflow tools, network domains, and owner tags.
-
-| Layer | What LeastCut evaluates |
-| --- | --- |
-| gh-aw | Markdown declares token permissions, toolsets, shell access, and egress. Paired `.lock.yml` files expose compiled job permissions and action references. |
-| OIDC → AWS IAM | LeastCut checks audience and subject constraints on GitHub-trusting roles. It traces potential paths from token-capable workflows through those roles, checks both sides of each `sts:AssumeRole` hop, and tests identity policies against 58 escalation rules. |
-| FinOps | An Allow for a `bedrock:` or `agentcore:` action, or for `*`, triggers an email-format check on the principal’s `owner` tag. The cut uses an email from telemetry or proposes the placeholder `owner@example.com` for review. |
-
-## How it uses Relate
-
-**Mode.** The demo ships as one RelateDB file, `data/leastcut.rl`. `leastcut scan` builds the same graph in `:memory:` by default, or saves it to a file with `--db`.
-
-**Why this mode.** RelateDB runs without a server, so a closed `.rl` file can travel in Git or as a CI artifact. `GraphActor` owns the connection on one worker thread to respect `relate.threadsafety == 1`, and RelateDB locks the file while a writer has it open. Scans query node counts and escalation paths in Cypher 25. Native `ANY SHORTEST` traversals use inline relationship filters to skip blocked hops during path selection.
-
-**What the graph models.** `Workflow`, `Principal`, `Policy`, and `Rule` nodes represent CI workflows, IAM identities, their policies, and escalation rules. `HAS_POLICY` records policy attachments and inline policies, `OIDC_TRUSTS` records candidate workflow-to-role trust, `ASSUMES` represents two-sided role assumption, and `CAN_ESCALATE` records a matched rule.
-
-Run this Cypher 25 query after installing LeastCut to see the demo’s shortest workflow-to-rule path. It returns `ci-triage → github-deploy → iam-001` as JSON.
-
-```bash
-leastcut query data/leastcut.rl '
-MATCH p = ANY SHORTEST (w:Workflow)
-  -[r:ASSUMES|OIDC_TRUSTS|CAN_ESCALATE WHERE coalesce(r.allowed, true) = true]->+(rule:Rule)
-RETURN w.id AS workflow, rule.id AS rule, [n IN nodes(p) | n.id] AS path'
-```
-
-## Where the data lives
-
-The committed store is the **pre-cut** demo graph. It contains 1 workflow, 3 principals, 3 policies, and 58 rules, plus 1 `OIDC_TRUSTS`, 2 `CAN_ESCALATE`, and 3 `HAS_POLICY` relationships. The schema supports `ASSUMES` and the demo has no matching role-to-role hop. The store includes the parsed policy and workflow data used by `verify`. Telemetry is supplied separately. [RelateDB store](data/leastcut.rl) · [Source fixtures and telemetry](data/real_scan/)
-
-To regenerate the demo into a fresh store at `$rebuilt`, run this from the checkout.
-
-```bash
-rebuilt="$(mktemp -d)/leastcut.rl" && leastcut scan data/real_scan --tf-dir data/real_scan/infra --ghaw-dir data/real_scan/workflows --rules-dir src/leastcut/data/rules/pathfinding --db "$rebuilt"
-```
+**3 modeled paths → 0** in the bundled demo. The strict patch preserves the recorded IAM calls, workflow tools, and network domains. [Watch the 1:37 demo](https://youtu.be/LhjDcLJvJYE) · [Try the interactive site](https://leastcut.tech) · [Judges’ walkthrough](#for-judges-in-60-seconds)
 
 ## Setup and run
 
-From the repository root, use Python 3.11–3.13. The `web` extra installs the explorer and `dev` installs the test tools. [Package metadata](pyproject.toml)
+From the root of this checkout, with Python 3.11–3.13, run:
 
 ```bash
-git clone https://github.com/Shivam007kumar/LeastCut.git
-cd LeastCut
 python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[dev,web]'
-
-leastcut query data/leastcut.rl "MATCH (w:Workflow)-[:OIDC_TRUSTS]->(p:Principal)-[:CAN_ESCALATE]->(r:Rule) RETURN w.id AS workflow, p.id AS role, r.id AS rule"
+.venv/bin/python -m pip install -e '.[web]'
+.venv/bin/leastcut scan data/real_scan
 ```
 
-The demo runs offline. The workflow can request an OIDC token, the deploy role trusts a broad GitHub subject, and a separate Bedrock role lacks an owner tag. To see the pre-cut findings, run `leastcut verify data/leastcut.rl --usage data/real_scan/usage/telemetry.jsonl`. It reports three modeled paths and exits with status 1.
+The scan reports **3 attack paths**. For the same result with Docker:
+
+```bash
+docker build -t leastcut-demo . && docker run --rm -v "$PWD:/work:ro" leastcut-demo scan /work/data/real_scan
+```
+
+<a href="https://leastcut.tech/#explorer"><img src="assets/workflow-cut.gif" width="520" alt="The local explorer switches from three active escalation paths to zero. The issue-triage workflow keeps its issues toolset and access to api.github.com."></a>
+
+Local explorer preview. [Before cut, full size](assets/web-ui-workflow-before-cut.png) · [After cut, full size](assets/web-ui-workflow-after-cut.png) · [Public demo screenshot](assets/producthomepage.png)
+
+## Use case
+
+Why does an issue-triage workflow show up in an AWS privilege review? The workflow can request a GitHub OIDC token, the deploy role trusts a broad GitHub subject, and the role’s policy permits an escalation. A reviewer can follow those relationships to the policy that needs an edit and check that the workflow still has the access it used.
+
+## For judges in 60 seconds
+
+After setup, both steps run offline from the repo root and need no AWS or GitHub credentials.
+
+**1. Ask the saved graph which escalation rule the workflow can reach.** This Cypher 25 query follows allowed trust and escalation edges. The middle node names the IAM role that connects the workflow to the finding.
+
+```bash
+.venv/bin/leastcut query data/leastcut.rl '
+MATCH p = ANY SHORTEST (w:Workflow)
+  -[r:OIDC_TRUSTS|ASSUMES|CAN_ESCALATE WHERE coalesce(r.allowed, true) = true]->+(rule:Rule)
+RETURN [n IN nodes(p) | n.id] AS path'
+```
+
+```json
+[
+  {
+    "path": [
+      "ci-triage",
+      "github-deploy",
+      "iam-001"
+    ]
+  }
+]
+```
+
+**2. Cut the paths and verify the files a reviewer would receive.** The strict cut can add targeted IAM denies, trim unused workflow access, and add owner tags. It reparses the emitted files before reporting success.
 
 ```bash
 usage=data/real_scan/usage/telemetry.jsonl
 out=$(mktemp -d)
-
-leastcut scan data/real_scan
-leastcut cut --strict data/real_scan --usage "$usage" \
-  --out-dir "$out/patched" --pr-md "$out/review.md"
-leastcut verify "$out/patched" --usage "$usage"
+.venv/bin/leastcut cut --strict data/real_scan --usage "$usage" --out-dir "$out/patched" --pr-md "$out/review.md"
+.venv/bin/leastcut verify "$out/patched" --usage "$usage"
 ```
 
-Expect **3 modeled paths → 0** and **0 broken usages**. The cut writes to a fresh directory and reparses the emitted files before reporting success.
+Expected final line from `verify`:
 
-```bash
-# Compare declared workflow access with observed tools and domains.
-leastcut audit --ghaw-dir data/real_scan/workflows --usage "$usage"
-
-# Scan both bundled datasets and save per-project findings.
-leastcut bulk-scan data/datasets --json-out "$out/bulk.json"
-
-# Inspect the before/after graph and patch diffs. Stop with Ctrl-C.
-leastcut serve data/real_scan --usage "$usage"
+```text
+Verified: 0 escalations, usages preserved, owner tags present.
 ```
 
-The explorer binds to loopback without authentication. It computes its own non-strict preview, which can propose new grants. Review `$out/review.md` for the strict cut. [Open the explorer](http://127.0.0.1:8000/) · [Explorer implementation](src/leastcut/web/server.py)
+Open `$out/review.md` for the patch diff. The local explorer shown above computes its own non-strict preview. The CLI report contains the strict proposal.
 
-To use Docker, build the image from the checkout and run the scan from the repository you want to inspect. The operator guide covers repo triage, telemetry-backed cuts, the explorer, and PR checks. [Dockerfile](Dockerfile) · [Operator guide](GUIDE.md)
+## How it uses Relate
 
-```bash
-docker build -t leastcut .
-docker run --rm -v "$PWD:/work" leastcut scan /work
-```
+**Mode.** Single file.
 
-`leastcut cut` defaults to strict mode. It adds targeted IAM denies and can trim workflow access absent from the usage log. The verifier replays the proposed actions and rechecks paths, supplied observations, and owner tags. A supplied call already denied at baseline fails verification. The solver uses a deterministic weighted heuristic with no minimum-cost guarantee. [CLI](src/leastcut/cli.py) · [Cut solver](src/leastcut/solver/rollback_cut.py) · [Verifier](src/leastcut/solver/verify_cut.py)
+**Why this mode.** RelateDB runs without a server, so a closed `.rl` file can travel in Git or as a CI artifact. `GraphActor` owns the connection on one worker thread to respect `relate.threadsafety == 1`, and RelateDB locks the file while a writer has it open.
 
-## Verified benchmarks
+- [x] **Stored graph.** `Workflow`, `Principal`, `Policy`, and `Rule` nodes connect through `OIDC_TRUSTS`, `ASSUMES`, `HAS_POLICY`, and `CAN_ESCALATE`. The CLI also uses in-memory Relate for the default scan.
+- [x] **Native Cypher 25 traversal.** `ANY SHORTEST` filters edges inside the relationship pattern so a blocked shortcut cannot hide a longer allowed route.
+- [x] **Read-only open.** Judges can query or verify the shipped store directly. NetworkX serves as an independent in-memory test oracle. Relate lets reviewers reopen the same evidence and ask new Cypher questions after the scanner exits.
 
-The offline IAM fixture exercises 89 principals across 45 Terraform files. It probes two synthetic calls per principal and supplies only the 22 allowed by the original policies. [Fixture results](benchmarks/RESULTS.md)
+The rollback cut is a patch to source files. Explicit database rollback, `ALL SHORTEST`, MCP, and browser WASM are outside this integration. [Graph implementation](src/leastcut/graph/)
 
-| Offline IAM fixture | Result |
-| --- | ---: |
-| Modeled paths before → after strict cut | **310 → 0** |
-| Cut actions | 256 |
-| Supplied calls preserved | 22 of 22 |
-| Principal/rule pair counts, RelateDB / NetworkX | 310 / 310 |
+## Where the data lives
 
-The public runs used pinned source revisions. The stress run used generated roles and supplied zero usage observations. [Revisions, measurements, and reproduction details](benchmarks/PUBLIC_RESULTS.md)
+[`data/leastcut.rl`](data/leastcut.rl) is the **pre-cut** demo store. It contains one workflow, three IAM principals, three policies, and 58 rules. The demo’s workflow reaches the deploy role directly through OIDC. The schema also supports role-to-role hops. Telemetry ships separately, and the cut writes patched files and a review report to the output paths you choose. [Demo sources and telemetry](data/real_scan/) · [Rebuild the store](GUIDE.md)
 
-| Corpus | Input | Recorded result |
-| --- | --- | --- |
-| GitHub `gh-aw` | **375 workflows** with matching locks | 2,781 compiled jobs, 760 jobs with `id-token: write`, 0 parse errors |
-| CloudGoat | **92 principals** parsed from Terraform | 81 pre-cut paths, 4 missing owner tags, 0 parse errors |
-| Managed-policy stress | **5,000 generated roles**, 628 public AWS managed-policy documents | 2,297 principal/rule pairs, 2,170 strict cut actions, 0 remaining paths in 140.830 s wall time |
+## What is real
 
-**227 tests pass** with `python -m pytest -q`, including 225 existing tests and two RelateDB CLI regressions. To refresh the offline results and local timings, run `python benchmarks/run_benchmarks.py`. [Tests](tests/) · [Benchmark runner](benchmarks/run_benchmarks.py)
+Of the results below, only the authored demo demonstrates a path from a GitHub workflow through OIDC to an AWS escalation rule.
 
-## Scope and related tools
+| Input | What was measured |
+| --- | --- |
+| Authored cross-layer demo | 3 modeled paths before the strict cut, 0 after. The verifier checks supplied fixture telemetry. |
+| `iam-vulnerable` playground with synthetic usage | 310 paths → 0. All 22 baseline-allowed calls preserved. Relate and NetworkX each counted 310 principal/rule pairs. |
+| Public `github/gh-aw` source | 375 workflow/lock pairs and 2,781 compiled jobs parsed. |
+| Public CloudGoat Terraform scenarios | 92 principals and 81 pre-cut paths from static source analysis. |
+| Synthetic scale test with public AWS managed policies | 5,000 generated roles using 628 policy documents. The run found 2,297 principal/rule pairs and finished verification with 0 remaining paths in 140.830 s end to end. It supplied no usage observations. |
 
-PMapper maps reachability among identities in an AWS account. Cloudsplaining prioritizes risks in IAM policies. Prowler audits cloud posture and compliance. LeastCut focuses on the patch a reviewer can make to IAM and workflow source. [PMapper](https://github.com/nccgroup/PMapper) · [Cloudsplaining](https://github.com/salesforce/cloudsplaining) · [Prowler](https://github.com/prowler-cloud/prowler)
+The repository records **227 passing tests**, including Relate CLI regressions. [Test suite](tests/) · [Offline fixture measurements](benchmarks/RESULTS.md) · [Pinned public revisions and stress results](benchmarks/PUBLIC_RESULTS.md)
 
-- **AWS coverage.** Inputs are Terraform, saved plan JSON, and IAM authorization-details JSON. Organization SCPs, S3 and KMS resource policies, and live ABAC are outside the model. The CLI evaluates time conditions at the fixed instant `2026-12-03T00:00:00Z`.
-- **Terraform resolution.** Use `--plan-json` for resolved modules, `for_each`, `count`, and computed locals. Supply matching `.tf` sources via `--tf-dir` to emit patches from a plan. For static HCL, `scan`, `cut`, and `verify` accept `--account-id`. Without it, a unique role name can match assumed-role usage. Verification rejects ambiguous cross-account matches.
-- **Trust and usage.** OIDC paths are candidates. Confirm the workflow’s actual repository and ref against the role’s subject conditions. Preservation covers only the observations supplied to verification.
+## Pull request checks
 
-Vendored rules and fixtures retain their upstream licenses. [pathfinding.cloud](data/rules/pathfinding/LICENSE) · [iam-vulnerable](data/datasets/iam-vulnerable/LICENSE) · [gh-aw samples](data/datasets/ghaw-samples/LICENSE)
+The example GitHub Actions workflow scans the **whole checkout** on PRs that touch Terraform or gh-aw Markdown. Existing findings can fail the check. It also requests a strict-cut report and publishes it to the job summary when available. Eligible same-repository PRs receive a review comment. The example supplies no telemetry. [PR workflow](examples/leastcut-pr.yml) · [Operator guide](GUIDE.md)
+
+| Command | Exit 0 | Exit 1 | Exit 2 examples |
+| --- | --- | --- | --- |
+| `scan --fail-on-findings` | Scan clean | Findings present | Missing inputs or rules |
+| `cut --strict` / `verify` | Verification passes | Verification fails | Invalid input or unmatched usage |
+
+## Limitations
+
+| Boundary | What to account for in review |
+| --- | --- |
+| OIDC reachability | The path is a candidate. Check the actual repository and ref against the role’s subject conditions. |
+| IAM coverage | The model omits Organizations SCPs, S3 and KMS resource policies, and live ABAC. Time conditions use the fixed instant `2026-12-03T00:00:00Z`. |
+| Input coverage | Static HCL can miss expanded resources. Supply a saved plan for resolved values and representative telemetry for usage checks. |
+| Patch selection | The strict solver uses a deterministic heuristic. It guarantees neither minimum cost nor preservation of unobserved workloads. |
+
+For account-wide IAM reachability, policy risk prioritization, or broader posture checks, see [PMapper](https://github.com/nccgroup/PMapper), [Cloudsplaining](https://github.com/salesforce/cloudsplaining), and [Prowler](https://github.com/prowler-cloud/prowler), respectively. The [operator guide](GUIDE.md) covers production telemetry, FinOps ownership, plan JSON, multi-repo scans, the explorer, and Docker.
+
+## Credits and licenses
+
+OpenAI Codex assisted with drafting this README and checking its examples. Vendored data retains its upstream licenses: [pathfinding.cloud rules (Apache-2.0)](data/rules/pathfinding/LICENSE), [Bishop Fox iam-vulnerable fixtures (MIT)](data/datasets/iam-vulnerable/LICENSE), and [GitHub gh-aw samples (MIT)](data/datasets/ghaw-samples/LICENSE).
